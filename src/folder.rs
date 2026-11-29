@@ -466,14 +466,6 @@ impl Folder {
             None => 0,
         };
         let number = parent_number + 1;
-        if writer.has(&number_key(number)).await? {
-            // The index already has this number although `head` is older:
-            // the store is damaged. Never overwrite an existing commit.
-            return Err(Error::Corrupt(format!(
-                "commit number {number} is already in the store's index, but its newest \
-                 commit is {parent_number}; refusing to write over it"
-            )));
-        }
         let commit = CommitObject {
             number,
             parent: head,

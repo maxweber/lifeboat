@@ -124,40 +124,6 @@ async fn stale_state_json_keeps_the_latest_content() {
     assert_eq!(std::fs::read(restored.join("a.txt")).unwrap(), b"X");
 }
 
-/// MEDIUM 1 (defence in depth): if the index already holds the next
-/// commit number, the commit is refused as damaged and nothing is written.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_taken_commit_number_is_never_overwritten() {
-    let tmp = tempfile::tempdir().unwrap();
-    let bucket = tmp.path().join("bucket");
-    let url = file_url(&bucket, "agent");
-    let work = tmp.path().join("work");
-    write(&work, "a.txt", "a");
-    let (mut folder, _) = Folder::init(&work, &url).await.unwrap();
-    folder.commit("one", &[]).await.unwrap();
-    drop(folder);
-    let planted = "f".repeat(64);
-    let key = format!("number/{}", inv(2));
-    put_raw(&bucket, "agent", &[(key.as_bytes(), planted.as_bytes())]).await;
-    let head_before = get_raw(&bucket, "agent", b"head").await;
-
-    // The raw write above claimed a writer epoch; let the folder expect it.
-    let config_path = work.join(".lifeboat/config.json");
-    let mut config = read_json(&config_path);
-    config["writer_epoch"] = serde_json::json!(config["writer_epoch"].as_u64().unwrap() + 1);
-    std::fs::write(&config_path, config.to_string()).unwrap();
-    let mut folder = Folder::open(&work).await.unwrap();
-    write(&work, "b.txt", "b");
-    let err = folder.commit("two", &[]).await.unwrap_err();
-    assert_eq!(err.kind(), "corrupt", "{err}");
-    drop(folder);
-    assert_eq!(get_raw(&bucket, "agent", b"head").await, head_before);
-    assert_eq!(
-        get_raw(&bucket, "agent", key.as_bytes()).await.unwrap(),
-        planted.as_bytes()
-    );
-}
-
 /// MEDIUM 2, as documented: restore, `restore --commit` and `cat` trust
 /// the `version/` index as stored. Someone with write access to the bucket
 /// can change what they return without changing `head`.

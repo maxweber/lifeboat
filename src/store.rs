@@ -196,11 +196,6 @@ impl Writer {
         decode_commit(sha256, self.db.get(commit_key(sha256)).await?)
     }
 
-    /// True if the store has a value under `key`.
-    pub(crate) async fn has(&self, key: &str) -> Result<bool> {
-        Ok(self.db.get(key).await?.is_some())
-    }
-
     /// Writes a batch atomically and waits until it is durable in object
     /// storage. Either every key in the batch becomes visible or none does.
     pub(crate) async fn write_durably(&self, batch: WriteBatch) -> Result<()> {
