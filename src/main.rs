@@ -110,8 +110,9 @@ enum Output {
     Init(InitReport),
     Status(Status),
     Commit(CommitReport),
-    Log(Vec<CommitRecord>),
-    FileLog(FileLog),
+    /// The commits, and whether `-n 0` asked for none.
+    Log(Vec<CommitRecord>, bool),
+    FileLog(FileLog, bool),
     Cat(CatReport),
     Restore(RestoreReport),
     RestoreCopy(RestoreReport),
@@ -141,7 +142,11 @@ async fn main() -> ExitCode {
             } else {
                 eprintln!("error: {e}");
             }
-            ExitCode::from(if matches!(e, Error::Fenced) { 3 } else { 1 })
+            ExitCode::from(match e {
+                Error::Fenced => 3,
+                Error::Usage(_) => 2,
+                _ => 1,
+            })
         }
     }
 }
@@ -190,7 +195,10 @@ async fn run(command: Command, json: bool) -> lifeboat::Result<Output> {
                     .location()
                     .clone(),
             };
-            Ok(Output::Log(lifeboat::log(&location, limit).await?))
+            Ok(Output::Log(
+                lifeboat::log(&location, limit).await?,
+                limit == Some(0),
+            ))
         }
         Command::Log {
             store,
@@ -200,6 +208,7 @@ async fn run(command: Command, json: bool) -> lifeboat::Result<Output> {
             let (location, path) = locate(&cwd, store, &path).await?;
             Ok(Output::FileLog(
                 lifeboat::file_log(&location, &path, limit).await?,
+                limit == Some(0),
             ))
         }
         Command::Cat {
@@ -213,7 +222,7 @@ async fn run(command: Command, json: bool) -> lifeboat::Result<Output> {
                 Some(output) => Ok(Output::Cat(
                     lifeboat::cat_to_file(&location, &path, commit, cwd.join(output)).await?,
                 )),
-                None if json => Err(Error::Invalid(
+                None if json => Err(Error::Usage(
                     "cat --json needs --output <file>: standard output carries the JSON".into(),
                 )),
                 None => {
@@ -283,8 +292,8 @@ impl Output {
             Output::Init(r) => serde_json::to_value(r),
             Output::Status(r) => serde_json::to_value(r),
             Output::Commit(r) => serde_json::to_value(r),
-            Output::Log(commits) => Ok(json!({ "commits": commits })),
-            Output::FileLog(r) => serde_json::to_value(r),
+            Output::Log(commits, _) => Ok(json!({ "commits": commits })),
+            Output::FileLog(r, _) => serde_json::to_value(r),
             Output::Cat(r) => serde_json::to_value(r),
             Output::Restore(r) | Output::RestoreCopy(r) => serde_json::to_value(r),
             Output::Checkpoint(r) => serde_json::to_value(r),
@@ -332,13 +341,17 @@ impl Output {
                 push_skipped(&mut out, &r.skipped);
                 out
             }
-            Output::Log(commits) => {
+            Output::Log(_, true) | Output::FileLog(_, true) => String::new(),
+            Output::Log(commits, _) => {
                 if commits.is_empty() {
                     return "No commits yet.\n".to_string();
                 }
                 let mut out = String::new();
                 for c in commits {
-                    out.push_str(&format!("commit {}  {}  {}\n", c.number, c.time, c.message));
+                    out.push_str(&format!(
+                        "commit {}  {}  {}\n  sha256    {}\n",
+                        c.number, c.time, c.message, c.sha
+                    ));
                     push_paths(&mut out, "added", &c.added);
                     push_paths(&mut out, "modified", &c.modified);
                     push_paths(&mut out, "deleted", &c.deleted);
@@ -346,7 +359,7 @@ impl Output {
                 }
                 out
             }
-            Output::FileLog(log) => {
+            Output::FileLog(log, _) => {
                 if log.versions.is_empty() {
                     return format!("No commit has stored {}.\n", log.path);
                 }

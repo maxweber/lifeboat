@@ -16,8 +16,16 @@ use crate::local::STATE_DIR;
 pub const IGNORE_FILE: &str = ".lifeboatignore";
 
 /// Patterns that are always active. Things in here can be downloaded or
-/// rebuilt again, so storing them would only cost money.
-pub const DEFAULT_IGNORES: &[&str] = &["node_modules/", ".cache/"];
+/// rebuilt again, so storing them would only cost money. The last two are
+/// lifeboat's own hidden temporary files of `cat --output` and `restore`
+/// (normally in `.lifeboat/tmp/`, but next to the target outside a
+/// connected folder); a half-written one must never be committed.
+pub const DEFAULT_IGNORES: &[&str] = &[
+    "node_modules/",
+    ".cache/",
+    ".*.lifeboat-cat-*",
+    ".*.lifeboat-restore-*",
+];
 
 /// Compiled ignore patterns for one folder.
 pub(crate) struct IgnoreRules {
@@ -81,5 +89,8 @@ mod tests {
         assert!(!ignored("keep.tmp", false));
         assert!(!ignored("events/0000001.edn", false));
         assert!(!ignored(IGNORE_FILE, false));
+        assert!(ignored(".notes.md.lifeboat-cat-123-456", false));
+        assert!(ignored("sub/.copy.lifeboat-restore-123-456", true));
+        assert!(!ignored("lifeboat-cat.md", false));
     }
 }

@@ -139,6 +139,10 @@ pub enum Error {
     #[error("{0}")]
     Invalid(String),
 
+    /// The command was used wrongly (exit code 2).
+    #[error("{0}")]
+    Usage(String),
+
     /// Data in the object store is not what lifeboat expects.
     #[error("stored data is damaged: {0}")]
     Corrupt(String),
@@ -202,6 +206,7 @@ impl Error {
             Error::CommitNotFound { .. } => "commit_not_found",
             Error::FileNotFound { .. } => "file_not_found",
             Error::Invalid(_) => "invalid",
+            Error::Usage(_) => "usage",
             Error::Corrupt(_) => "corrupt",
             Error::Io { .. } => "io",
             Error::Db(_) => "db",

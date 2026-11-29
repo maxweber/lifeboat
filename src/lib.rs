@@ -29,6 +29,7 @@
 //!
 //! See the README for the full story.
 
+mod cache;
 mod chunks;
 mod error;
 mod failfast;
@@ -45,8 +46,8 @@ mod store;
 pub use error::{Error, Result};
 pub use folder::{CheckpointInfo, CommitOptions, CommitReport, Folder, InitReport, Status};
 pub use format::{
-    CommitRecord, Content, FileEntry, CHUNK_SIZE, FORMAT_VERSION, INLINE_COMMIT_LIMIT,
-    INLINE_LIMIT, TOMBSTONE,
+    ChunkList, ChunkRef, CommitObject, CommitRecord, Content, FileEntry, PathEntry, Stored,
+    VersionValue, CHUNK_SIZE, FORMAT_VERSION, INLINE_COMMIT_LIMIT, INLINE_LIMIT,
 };
 pub use history::{
     cat, cat_to_file, file_log, stored_path, CatReport, Change, FileLog, FileVersion,

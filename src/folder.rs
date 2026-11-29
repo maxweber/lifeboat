@@ -9,8 +9,9 @@ use slatedb::WriteBatch;
 use crate::chunks::{self, ChunkJob};
 use crate::error::{Error, IoContext, Result};
 use crate::format::{
-    commit_key, decode_entry, encode_entry, file_key, version_key, CommitRecord, Content, Head,
-    Meta, FORMAT_VERSION, HEAD_KEY, META_KEY, TOMBSTONE,
+    blob_key, chunklist_key, commit_key, number_key, version_key, ChunkList, CommitObject,
+    CommitRecord, Content, Meta, PathEntry, Stored, VersionValue, FORMAT_VERSION, HEAD_KEY,
+    META_KEY,
 };
 use crate::local::{self, Config, FolderLock, Known, LocalState};
 use crate::location::StoreLocation;
@@ -161,7 +162,7 @@ impl Folder {
                         files: stored.entries.len(),
                     });
                 } else {
-                    Some((epoch, stored.head, head.token))
+                    Some((epoch, stored.head, head))
                 }
             }
         };
@@ -200,12 +201,9 @@ impl Folder {
         existing: Option<(u64, u64, Option<String>)>,
     ) -> Result<(Config, LocalState, bool)> {
         let writer_id = local::new_writer_id();
-        let (writer_epoch, head, last_token, created) = match existing {
-            None => {
-                let (epoch, token) = create_store(location, &writer_id).await?;
-                (epoch, 0, Some(token), true)
-            }
-            Some((epoch, head, token)) => (epoch, head, token, false),
+        let (writer_epoch, head, last_commit, created) = match existing {
+            None => (create_store(location).await?, 0, None, true),
+            Some((epoch, head, sha)) => (epoch, head, sha, false),
         };
         let state = LocalState {
             head,
@@ -216,8 +214,8 @@ impl Folder {
             writer_id,
             writer_epoch,
             claiming_epoch: None,
-            last_token,
-            pending_token: None,
+            last_commit,
+            pending_commit: None,
             // Just created, or checked while reading the existing store.
             store_format: Some(FORMAT_VERSION),
         };
@@ -405,14 +403,18 @@ impl Folder {
         mut changes: Changes,
     ) -> Result<CommitReport> {
         let head = writer.head().await?;
-        if !self.newest_commit_is_mine(&head) {
+        if !self.newest_commit_is_mine(head.as_deref()) {
+            let store = match &head {
+                Some(sha) => writer.commit(sha).await?.number,
+                None => 0,
+            };
             return Err(Error::StaleFolder {
-                store: head.commit,
+                store,
                 folder: self.state.head,
             });
         }
         let full_scan = only.is_empty();
-        if head.commit != self.state.head {
+        if head != self.config.last_commit {
             // The newest commit is exactly the one this folder was writing
             // when its process stopped: it reached the store, but the local
             // cache was not updated. The folder is up to date; only the
@@ -421,8 +423,8 @@ impl Folder {
             self.state.head = rebuilt.head;
             self.state.entries = rebuilt.entries;
             local::write_state(&self.root, &self.state)?;
-            self.config.last_token = head.token.clone();
-            self.config.pending_token = None;
+            self.config.last_commit = head.clone();
+            self.config.pending_commit = None;
             local::write_config(&self.root, &self.config)?;
             changes = self.find_changes(only).await?;
             if changes.is_empty() {
@@ -448,46 +450,59 @@ impl Folder {
         }
 
         // Step 4: one atomic, durable write with everything else.
-        let number = head.commit + 1;
-        let record = CommitRecord {
-            number,
+        let commit = CommitObject {
+            number: self.state.head + 1,
+            parent: head,
             time: humantime::format_rfc3339_millis(std::time::SystemTime::now()).to_string(),
             message: options.message,
             writer: self.config.writer_id.clone(),
-            added: paths(&changes.added),
-            modified: paths(&changes.modified),
+            token: local::random_hex(),
+            added: path_entries(&changes.added),
+            modified: path_entries(&changes.modified),
             deleted: changes.deleted.clone(),
         };
-        // Every changed path is written twice: `file/<path>` is the latest
-        // entry (overwritten), `version/<path>\0<number>` keeps this
-        // version for good. Both are in this one batch, so the history
-        // never differs from the latest state.
+        let (bytes, sha) = commit.encode();
+        let number = commit.number;
         let mut batch = WriteBatch::new();
+        // File contents the store does not have yet. Content is named by
+        // its hash, so writing a known one again would change nothing.
+        let (mut known_blobs, mut known_lists) = self.known_contents();
         for scanned in changed() {
-            let path = &scanned.entry.path;
-            let value = encode_entry(&scanned.entry, &scanned.inline);
-            batch.put(version_key(path, number), &value);
-            batch.put(file_key(path), value);
+            let entry = &scanned.entry;
+            match &entry.content {
+                Content::Inline if known_blobs.insert(entry.sha256.clone()) => {
+                    batch.put(blob_key(&entry.sha256), &scanned.inline);
+                }
+                Content::Chunks { .. } if known_lists.insert(entry.sha256.clone()) => {
+                    let list = ChunkList::of(entry).expect("a big file has a chunk list");
+                    batch.put(chunklist_key(&entry.sha256), to_json(&list));
+                }
+                _ => {}
+            }
         }
-        for path in &changes.deleted {
-            batch.delete(file_key(path));
-            batch.put(version_key(path, number), TOMBSTONE);
+        batch.put(commit_key(&sha), &bytes);
+        batch.put(number_key(number), &sha);
+        let versions = commit
+            .added
+            .iter()
+            .chain(&commit.modified)
+            .map(|p| (p.path.as_str(), p.stored.clone()))
+            .chain(commit.deleted.iter().map(|p| (p.as_str(), Stored::Deleted)));
+        for (path, stored) in versions {
+            let value = VersionValue {
+                stored,
+                commit: number,
+            };
+            batch.put(version_key(path, number), to_json(&value));
         }
-        batch.put(commit_key(number), to_json(&record));
         if writer.unfinished() {
             // The store's creation stopped before its first write.
             batch.put(META_KEY, to_json(&Meta::current()));
         }
-        let token = local::random_hex();
-        let new_head = Head {
-            commit: number,
-            writer: Some(self.config.writer_id.clone()),
-            token: Some(token.clone()),
-        };
-        batch.put(HEAD_KEY, to_json(&new_head));
-        // Note the token durably before writing, so after a crash the next
+        batch.put(HEAD_KEY, &sha);
+        // Note the commit durably before writing, so after a crash the next
         // command can recognise this exact commit in the store.
-        self.config.pending_token = Some(token.clone());
+        self.config.pending_commit = Some(sha.clone());
         local::write_config(&self.root, &self.config)?;
         writer.write_durably(batch).await?;
 
@@ -526,12 +541,12 @@ impl Folder {
             self.state.rebuilt = false;
         }
         // State first, then config: if we stop in between, the pending
-        // token still identifies this commit.
+        // commit still identifies this commit.
         local::write_state(&self.root, &self.state)?;
-        self.config.last_token = Some(token);
-        self.config.pending_token = None;
+        self.config.last_commit = Some(sha.clone());
+        self.config.pending_commit = None;
         local::write_config(&self.root, &self.config)?;
-        report.commit = Some(record);
+        report.commit = Some(commit.record(&sha));
         Ok(report)
     }
 
@@ -540,7 +555,10 @@ impl Folder {
     pub async fn checkpoint(&mut self, name: &str) -> Result<CheckpointInfo> {
         let writer = self.open_writer().await?;
         let result = async {
-            let commit = writer.head().await?.commit;
+            let commit = match writer.head().await? {
+                Some(sha) => writer.commit(&sha).await?.number,
+                None => 0,
+            };
             let id = writer.checkpoint(&self.location, name).await?;
             Ok::<_, Error>(CheckpointInfo {
                 name: name.to_string(),
@@ -553,6 +571,31 @@ impl Folder {
         let info = result?;
         closed?;
         Ok(info)
+    }
+
+    /// Contents committed file entries refer to: the store has them. The
+    /// SHA-256s of small files (in `blob/`) and of big files (in
+    /// `chunklist/`).
+    fn known_contents(
+        &self,
+    ) -> (
+        std::collections::HashSet<String>,
+        std::collections::HashSet<String>,
+    ) {
+        let mut blobs = std::collections::HashSet::new();
+        let mut lists = std::collections::HashSet::new();
+        for k in self.state.entries.values() {
+            match &k.entry.content {
+                Content::Inline => {
+                    blobs.insert(k.entry.sha256.clone());
+                }
+                Content::Chunks { .. } => {
+                    lists.insert(k.entry.sha256.clone());
+                }
+                Content::Symlink { .. } => {}
+            }
+        }
+        (blobs, lists)
     }
 
     /// Chunks referenced by committed file entries: they are in the store.
@@ -589,7 +632,7 @@ impl Folder {
     /// - an earlier run of this folder claimed the epoch but died before it
     ///   could record it (`claiming_epoch` in config.json says so);
     /// - the store's newest commit is exactly the one this folder last
-    ///   made or saw (same commit token, see [`Self::newest_commit_is_mine`]):
+    ///   made or saw (same commit hash, see [`Self::newest_commit_is_mine`]):
     ///   whoever opened the store since then did not commit, so taking
     ///   over loses nothing.
     ///
@@ -626,7 +669,7 @@ impl Folder {
         }
         match self.claim(expected).await {
             Err(Error::Fenced) => {
-                if !self.newest_commit_is_mine(&self.read_head().await?) {
+                if !self.newest_commit_is_mine(self.read_head().await?.as_deref()) {
                     return Err(Error::Fenced);
                 }
                 let current = current_epoch(&self.location)
@@ -665,20 +708,20 @@ impl Folder {
     }
 
     /// Is the store's newest commit exactly the one this folder knows as
-    /// its latest? That is the case when its token is the token this folder
-    /// last committed or saw at the same commit number, or the token of
-    /// the commit this folder was writing when it stopped. A copied or
-    /// rolled-back folder fails this test as soon as any copy has
-    /// committed, because every commit gets a new random token.
-    fn newest_commit_is_mine(&self, head: &Head) -> bool {
+    /// its latest? That is the case when the store's `head` is the commit
+    /// this folder last made or saw, or the commit it was writing when it
+    /// stopped. Every commit carries a new random token, so no two commits
+    /// have the same hash: a copied or rolled-back folder fails this test
+    /// as soon as any copy has committed.
+    fn newest_commit_is_mine(&self, head: Option<&str>) -> bool {
         let pending =
-            self.config.pending_token.is_some() && head.token == self.config.pending_token;
-        let last = head.token == self.config.last_token && head.commit == self.state.head;
+            self.config.pending_commit.is_some() && head == self.config.pending_commit.as_deref();
+        let last = head == self.config.last_commit.as_deref();
         pending || last
     }
 
     /// Reads the store's `head` without opening it for writing.
-    async fn read_head(&self) -> Result<Head> {
+    async fn read_head(&self) -> Result<Option<String>> {
         let reader = Reader::open(&self.location).await?;
         let head = reader.head().await;
         reader.close().await?;
@@ -714,52 +757,46 @@ impl Folder {
     }
 }
 
-/// Creates a new, empty store and returns its writer epoch and the token
-/// of its (empty) first head.
-async fn create_store(location: &StoreLocation, writer_id: &str) -> Result<(u64, String)> {
+/// Creates a new, empty store (only its `meta`) and returns its writer
+/// epoch. The store has no `head` until its first commit.
+async fn create_store(location: &StoreLocation) -> Result<u64> {
     let writer = Writer::open(location, None).await?;
-    let token = local::random_hex();
     let mut batch = WriteBatch::new();
     batch.put(META_KEY, to_json(&Meta::current()));
-    let head = Head {
-        commit: 0,
-        writer: Some(writer_id.to_string()),
-        token: Some(token.clone()),
-    };
-    batch.put(HEAD_KEY, to_json(&head));
     let written = writer.write_durably(batch).await;
     let epoch = writer.epoch();
     writer.close().await?;
     written?;
-    Ok((epoch, token))
+    Ok(epoch)
 }
 
-/// Reads the store's file entries and head into a fresh local cache.
+/// Reads the store's latest files and head into a fresh local cache, and
+/// tells whether the store is unfinished (see [`Reader::unfinished`]).
 /// Every file will be re-read once on the next scan, because we cannot know
-/// what is on this disk. The flag says whether the store is unfinished (see
-/// [`Reader::unfinished`]).
+/// what is on this disk. Chunk lists are not read (they only save a few
+/// existence checks), so big files have an empty one.
 pub(crate) async fn stored_state(
     location: &StoreLocation,
     rebuilt: bool,
-) -> Result<(LocalState, Head, bool)> {
+) -> Result<(LocalState, Option<String>, bool)> {
     let reader = Reader::open(location).await?;
     let unfinished = reader.unfinished();
     let result = async {
-        let head = reader.head().await?;
+        let (head, number) = reader.head_and_number().await?;
         let mut entries = std::collections::BTreeMap::new();
-        let mut iter = reader.files().await?;
-        while let Some(kv) = iter.next().await? {
-            let (entry, _) = decode_entry(&kv.value)?;
-            let known = Known {
-                entry,
-                verified_ns: 0,
-                ctime_ns: 0,
-                ino: 0,
-            };
-            entries.insert(known.entry.path.clone(), known);
+        for (path, stored) in reader.state_at(number).await? {
+            if let Some(entry) = stored.entry(&path, Vec::new()) {
+                let known = Known {
+                    entry,
+                    verified_ns: 0,
+                    ctime_ns: 0,
+                    ino: 0,
+                };
+                entries.insert(path, known);
+            }
         }
         let state = LocalState {
-            head: head.commit,
+            head: number,
             rebuilt,
             entries,
         };
@@ -791,6 +828,19 @@ fn chunk_jobs<'a>(changed: impl Iterator<Item = &'a Scanned>) -> Vec<ChunkJob> {
 
 fn paths(scanned: &[Scanned]) -> Vec<String> {
     scanned.iter().map(|s| s.entry.path.clone()).collect()
+}
+
+/// The stored form of changed files, sorted by path (by its bytes).
+fn path_entries(scanned: &[Scanned]) -> Vec<PathEntry> {
+    let mut entries: Vec<PathEntry> = scanned
+        .iter()
+        .map(|s| PathEntry {
+            path: s.entry.path.clone(),
+            stored: Stored::of(&s.entry),
+        })
+        .collect();
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    entries
 }
 
 fn to_json<T: Serialize>(value: &T) -> Vec<u8> {

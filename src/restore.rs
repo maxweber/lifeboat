@@ -6,7 +6,10 @@
 //!
 //! - If the target folder does not exist, everything is written into a
 //!   hidden folder next to it (`.<name>.lifeboat-restore-<pid>-…`), which is
-//!   renamed into place at the end.
+//!   renamed into place at the end. When the target lies inside another
+//!   connected lifeboat folder, the hidden folder goes into that folder's
+//!   `.lifeboat/tmp/` instead (never committed), and restore holds that
+//!   folder's lock while it works.
 //! - If the target exists and is empty (for example a volume mounted at the
 //!   agent folder, which cannot be renamed), restore writes directly into
 //!   it. A marker file `.lifeboat/restoring` says "restore in progress"; a
@@ -21,23 +24,20 @@ use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
 use crate::chunks::{self, PARALLEL_TRANSFERS};
 use crate::error::{Error, IoContext, Result};
-use crate::format::{
-    decode_entry, decode_version, parse_version_key, sha256_hex, Content, FileEntry, Head, Version,
-    CHUNK_SIZE, FORMAT_VERSION,
-};
+use crate::format::{ChunkList, Content, FileEntry, Stored, FORMAT_VERSION};
 use crate::local::{
     self, now_ns, ns_to_system_time, Config, FolderLock, Known, LocalState, CONFIG_FILE, LOCK_FILE,
     STATE_DIR,
 };
 use crate::location::StoreLocation;
-use crate::store::{current_epoch, Reader};
+use crate::store::{current_epoch, Reader, PARALLEL_READS};
 
 /// What `restore` did.
 #[derive(Serialize, Debug, Clone, PartialEq, Eq)]
@@ -152,9 +152,11 @@ fn split_target(dir: &Path) -> Result<(PathBuf, PathBuf, String)> {
     Ok((target, parent, name))
 }
 
-/// Restores into a hidden folder next to `target` and renames it into place:
-/// the latest commit as a connected folder, or (with `commit`) that commit
-/// as a plain copy.
+/// Restores into a hidden folder and renames it into place: the latest
+/// commit as a connected folder, or (with `commit`) that commit as a plain
+/// copy. The hidden folder is next to `target`, or, when `target` lies
+/// inside a connected lifeboat folder, in that folder's `.lifeboat/tmp/`
+/// (so an interrupted restore is never committed), with its lock held.
 async fn restore_next_to(
     location: &StoreLocation,
     target: &Path,
@@ -163,12 +165,23 @@ async fn restore_next_to(
     commit: Option<u64>,
 ) -> Result<RestoreReport> {
     std::fs::create_dir_all(parent).at(parent)?;
-    let temp = parent.join(format!(
-        "{}{}-{}",
-        temp_prefix(name),
-        std::process::id(),
-        now_ns()
-    ));
+    let (temp, _lock) = match local::find_folder(parent).ok() {
+        Some(host) => {
+            let lock = FolderLock::acquire(&host).await?;
+            let tmp = local::fresh_tmp_dir(&host)?;
+            let temp = tmp.join(format!("restore-{}-{}", std::process::id(), now_ns()));
+            (temp, Some(lock))
+        }
+        None => {
+            let temp = parent.join(format!(
+                "{}{}-{}",
+                temp_prefix(name),
+                std::process::id(),
+                now_ns()
+            ));
+            (temp, None)
+        }
+    };
     std::fs::create_dir(&temp).at(&temp)?;
     let restored = match commit {
         None => restore_into(location, &temp).await,
@@ -214,49 +227,56 @@ async fn restore_in_place(location: &StoreLocation, target: &Path) -> Result<Res
     }
 }
 
-/// Writes the whole folder into `root` (a new, empty folder only we use).
+/// Writes the latest commit into `root` (a new, empty folder only we use)
+/// and connects it to the store.
 async fn restore_into(location: &StoreLocation, root: &Path) -> Result<RestoreReport> {
     // Read the epoch before the data, so the epoch is never newer than what we saw.
     let writer_epoch = current_epoch(location)
         .await?
         .ok_or_else(|| Error::StoreNotFound(location.url().to_string()))?;
 
-    let reader = Reader::open(location).await?;
+    let reader = Reader::open_protected(location).await?;
     // Reader::open checked the storage format; an unfinished store (no
     // `meta` yet) is checked again by the first commit, which writes it.
     let store_format = (!reader.unfinished()).then_some(FORMAT_VERSION);
-    let scanned = write_small_files(&reader, root).await;
+    let result = async {
+        let (head, number) = reader.head_and_number().await?;
+        let written = write_files(&reader, location, root, number).await?;
+        Ok::<_, Error>((head, number, written))
+    }
+    .await;
     reader.close().await?;
-    let (stored_head, mut entries, big_files, symlinks) = scanned?;
-    let head = stored_head.commit;
-    let head_token = stored_head.token;
+    let (head, number, written) = result?;
 
-    let chunks_downloaded = write_big_files(location, root, &big_files).await?;
-    create_symlinks(root, &symlinks)?;
     // Remember how each restored file looks on this disk now, so the first
     // `status` does not need to read them all again.
     let started_ns = now_ns();
-    for known in entries.values_mut() {
-        let path = safe_join(root, &known.entry.path)?;
+    let mut entries = BTreeMap::new();
+    for mut entry in written.entries {
+        let path = safe_join(root, &entry.path)?;
         let meta = std::fs::symlink_metadata(&path).at(&path)?;
-        known.verified_ns = started_ns;
-        known.ctime_ns = local::ctime_ns(&meta);
-        known.ino = std::os::unix::fs::MetadataExt::ino(&meta);
-        known.entry.mtime_ns = local::mtime_ns(&meta);
+        entry.mtime_ns = local::mtime_ns(&meta);
+        let known = Known {
+            entry,
+            verified_ns: started_ns,
+            ctime_ns: local::ctime_ns(&meta),
+            ino: std::os::unix::fs::MetadataExt::ino(&meta),
+        };
+        entries.insert(known.entry.path.clone(), known);
     }
 
     let report = RestoreReport {
         store: location.url().to_string(),
         folder: root.display().to_string(),
-        commit: head,
+        commit: number,
         files: entries.len(),
         bytes: entries.values().map(|k| k.entry.size).sum(),
-        chunks_downloaded,
+        chunks_downloaded: written.chunks_downloaded,
     };
     local::write_state(
         root,
         &LocalState {
-            head,
+            head: number,
             rebuilt: false,
             entries,
         },
@@ -269,8 +289,8 @@ async fn restore_into(location: &StoreLocation, root: &Path) -> Result<RestoreRe
             writer_id: local::new_writer_id(),
             writer_epoch,
             claiming_epoch: None,
-            last_token: head_token,
-            pending_token: None,
+            last_commit: head,
+            pending_commit: None,
             store_format,
         },
     )?;
@@ -284,156 +304,131 @@ async fn restore_copy_into(
     root: &Path,
     commit: u64,
 ) -> Result<RestoreReport> {
-    let reader = Reader::open(location).await?;
-    let scanned = write_small_files_at(&reader, root, commit).await;
+    let reader = Reader::open_protected(location).await?;
+    let result = async {
+        let (_, latest) = reader.head_and_number().await?;
+        if commit == 0 || commit > latest {
+            return Err(Error::CommitNotFound { commit, latest });
+        }
+        write_files(&reader, location, root, commit).await
+    }
+    .await;
     reader.close().await?;
-    let later = scanned?;
-    let chunks_downloaded = write_big_files(location, root, &later.big_files).await?;
-    create_symlinks(root, &later.symlinks)?;
+    let written = result?;
     Ok(RestoreReport {
         store: location.url().to_string(),
         folder: root.display().to_string(),
         commit,
-        files: later.files,
-        bytes: later.bytes,
+        files: written.entries.len(),
+        bytes: written.entries.iter().map(|e| e.size).sum(),
+        chunks_downloaded: written.chunks_downloaded,
+    })
+}
+
+/// What [`write_files`] wrote.
+struct Written {
+    /// Every file and link, with chunk hashes for big files.
+    entries: Vec<FileEntry>,
+    chunks_downloaded: usize,
+}
+
+/// Writes every file of commit `number` into `root`.
+///
+/// First one pass over the history finds each path's version (small
+/// entries, no contents). Then small files are read from `blob/` (several
+/// at a time) and written, big files are downloaded chunk by chunk, and
+/// symbolic links come last, so no file write ever goes through a link.
+async fn write_files(
+    reader: &Reader,
+    location: &StoreLocation,
+    root: &Path,
+    number: u64,
+) -> Result<Written> {
+    let mut small = Vec::new();
+    let mut big = Vec::new();
+    let mut links = Vec::new();
+    for (path, stored) in reader.state_at(number).await? {
+        // Refuse unsafe paths before anything is written.
+        safe_join(root, &path)?;
+        match &stored {
+            Stored::Blob { .. } => small.push((path, stored)),
+            Stored::Chunks { .. } => big.push((path, stored)),
+            Stored::Symlink { .. } => links.push((path, stored)),
+            Stored::Deleted => {}
+        }
+    }
+    let mut entries = Vec::new();
+
+    // In hash order, so small files stored next to each other are read
+    // from the same cached block.
+    small.sort_by(|a, b| sha_of(&a.1).cmp(sha_of(&b.1)));
+    let mut blobs = futures::stream::iter(small)
+        .map(|(path, stored)| async move {
+            let entry = stored.entry(&path, Vec::new()).expect("a file");
+            let bytes = reader.blob(&entry.sha256).await?;
+            Ok::<_, Error>((entry, bytes))
+        })
+        .buffered(PARALLEL_READS);
+    while let Some(item) = blobs.next().await {
+        let (entry, bytes) = item?;
+        if bytes.len() as u64 != entry.size {
+            return Err(Error::Corrupt(format!(
+                "{} does not match its size",
+                entry.path
+            )));
+        }
+        let path = safe_join(root, &entry.path)?;
+        create_parent(&path)?;
+        let mut file = create_new(&path, &entry).await?;
+        file.write_all(&bytes).await.at(&path)?;
+        finish_file(file, &path, &entry).await?;
+        entries.push(entry);
+    }
+    drop(blobs);
+
+    let big: Vec<(FileEntry, ChunkList)> = futures::stream::iter(big)
+        .map(|(path, stored)| async move {
+            let entry = stored.entry(&path, Vec::new()).expect("a file");
+            let list = reader.chunklist(&path, &entry.sha256, entry.size).await?;
+            let hashes = list.chunks.iter().map(|c| c.sha256.clone()).collect();
+            let entry = stored.entry(&path, hashes).expect("a file");
+            Ok::<_, Error>((entry, list))
+        })
+        .buffered(PARALLEL_READS)
+        .try_collect()
+        .await?;
+    let chunks_downloaded = write_big_files(location, root, &big).await?;
+    entries.extend(big.into_iter().map(|(entry, _)| entry));
+
+    for (path, stored) in links {
+        let entry = stored.entry(&path, Vec::new()).expect("a link");
+        if let Content::Symlink { target } = &entry.content {
+            let at = safe_join(root, &path)?;
+            create_parent(&at)?;
+            std::os::unix::fs::symlink(target, &at).at(&at)?;
+        }
+        entries.push(entry);
+    }
+    Ok(Written {
+        entries,
         chunks_downloaded,
     })
 }
 
-/// Files that are written after the small ones, and what was found in all.
-#[derive(Default)]
-struct Later {
-    big_files: Vec<FileEntry>,
-    symlinks: Vec<FileEntry>,
-    files: usize,
-    bytes: u64,
+/// The content hash of a stored file ("" for others).
+fn sha_of(stored: &Stored) -> &str {
+    match stored {
+        Stored::Blob { sha256, .. } | Stored::Chunks { sha256, .. } => sha256,
+        _ => "",
+    }
 }
 
-/// One streaming pass over the whole history (`version/` keys, sorted by
-/// path, and per path oldest first). For each path the newest version from
-/// commit `commit` or before wins; a deleted path is left out. Small files
-/// are written right away; big files and symlinks are returned for later.
-async fn write_small_files_at(reader: &Reader, root: &Path, commit: u64) -> Result<Later> {
-    let latest = reader.head().await?.commit;
-    if commit == 0 || commit > latest {
-        return Err(Error::CommitNotFound { commit, latest });
+/// Creates the folders above a restored file.
+fn create_parent(path: &Path) -> Result<()> {
+    match path.parent() {
+        Some(parent) => std::fs::create_dir_all(parent).at(parent),
+        None => Ok(()),
     }
-    let mut later = Later::default();
-    // The path being looked at, and its newest value so far.
-    let mut current: Option<(String, Option<slatedb::bytes::Bytes>)> = None;
-    let mut iter = reader.all_versions().await?;
-    while let Some(kv) = iter.next().await? {
-        let (path, number) = parse_version_key(&kv.key)?;
-        if current.as_ref().is_none_or(|(p, _)| p != path) {
-            if let Some((p, Some(value))) = current.take() {
-                place_version(root, &p, &value, &mut later).await?;
-            }
-            current = Some((path.to_string(), None));
-        }
-        if number <= commit {
-            if let Some((_, newest)) = current.as_mut() {
-                *newest = Some(kv.value);
-            }
-        }
-    }
-    if let Some((p, Some(value))) = current.take() {
-        place_version(root, &p, &value, &mut later).await?;
-    }
-    Ok(later)
-}
-
-/// Writes one history value of `path` (unless it is a delete).
-async fn place_version(root: &Path, path: &str, value: &[u8], later: &mut Later) -> Result<()> {
-    let Version::File(entry, inline) = decode_version(value)? else {
-        return Ok(());
-    };
-    if entry.path != path {
-        return Err(Error::Corrupt(format!(
-            "history of {path} holds {}",
-            entry.path
-        )));
-    }
-    later.files += 1;
-    later.bytes += entry.size;
-    place_entry(
-        root,
-        entry,
-        inline,
-        &mut later.big_files,
-        &mut later.symlinks,
-    )
-    .await
-}
-
-/// Writes a small file right away; remembers a big file or symlink for later.
-async fn place_entry(
-    root: &Path,
-    entry: FileEntry,
-    inline: &[u8],
-    big_files: &mut Vec<FileEntry>,
-    symlinks: &mut Vec<FileEntry>,
-) -> Result<()> {
-    let path = safe_join(root, &entry.path)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).at(parent)?;
-    }
-    match &entry.content {
-        Content::Inline => {
-            if sha256_hex(inline) != entry.sha256 {
-                return Err(Error::Corrupt(format!(
-                    "{} does not match its hash",
-                    entry.path
-                )));
-            }
-            let mut file = create_new(&path, &entry).await?;
-            file.write_all(inline).await.at(&path)?;
-            finish_file(file, &path, &entry).await?;
-        }
-        Content::Chunks { .. } => big_files.push(entry),
-        Content::Symlink { .. } => symlinks.push(entry),
-    }
-    Ok(())
-}
-
-/// Creates the symlinks. Links come last: then no file write can ever go
-/// through a restored link.
-fn create_symlinks(root: &Path, symlinks: &[FileEntry]) -> Result<()> {
-    for entry in symlinks {
-        if let Content::Symlink { target } = &entry.content {
-            let path = safe_join(root, &entry.path)?;
-            std::os::unix::fs::symlink(target, &path).at(&path)?;
-        }
-    }
-    Ok(())
-}
-
-type Scanned = (
-    Head,
-    BTreeMap<String, Known>,
-    Vec<FileEntry>,
-    Vec<FileEntry>,
-);
-
-/// Reads all file entries. Writes the inline (small) files right away and
-/// returns the big files and symlinks for later.
-async fn write_small_files(reader: &Reader, root: &Path) -> Result<Scanned> {
-    let head = reader.head().await?;
-    let mut entries = BTreeMap::new();
-    let mut big_files = Vec::new();
-    let mut symlinks = Vec::new();
-    let mut iter = reader.files().await?;
-    while let Some(kv) = iter.next().await? {
-        let (entry, inline) = decode_entry(&kv.value)?;
-        place_entry(root, entry.clone(), inline, &mut big_files, &mut symlinks).await?;
-        let known = Known {
-            entry,
-            verified_ns: 0,
-            ctime_ns: 0,
-            ino: 0,
-        };
-        entries.insert(known.entry.path.clone(), known);
-    }
-    Ok((head, entries, big_files, symlinks))
 }
 
 /// Downloads the chunks of all big files, several at a time, and writes
@@ -441,17 +436,12 @@ async fn write_small_files(reader: &Reader, root: &Path) -> Result<Scanned> {
 async fn write_big_files(
     location: &StoreLocation,
     root: &Path,
-    files: &[FileEntry],
+    files: &[(FileEntry, ChunkList)],
 ) -> Result<usize> {
     let mut jobs = Vec::new();
-    for (file_index, entry) in files.iter().enumerate() {
-        if let Content::Chunks { chunk_size, chunks } = &entry.content {
-            check_chunk_list(entry, *chunk_size, chunks.len())?;
-            for (chunk_index, sha256) in chunks.iter().enumerate() {
-                let start = chunk_index as u64 * chunk_size;
-                let len = (*chunk_size).min(entry.size - start);
-                jobs.push((file_index, chunk_index, sha256.clone(), len));
-            }
+    for (file_index, (_, list)) in files.iter().enumerate() {
+        for (chunk_index, chunk) in list.chunks.iter().enumerate() {
+            jobs.push((file_index, chunk_index, chunk.sha256.clone(), chunk.size));
         }
     }
     let count = jobs.len();
@@ -471,9 +461,10 @@ async fn write_big_files(
     let mut open: Option<(tokio::fs::File, Sha256, u64)> = None;
     while let Some(item) = downloads.next().await {
         let (file_index, chunk_index, bytes) = item?;
-        let entry = &files[file_index];
+        let (entry, list) = &files[file_index];
         let path = safe_join(root, &entry.path)?;
         if chunk_index == 0 {
+            create_parent(&path)?;
             open = Some((create_new(&path, entry).await?, Sha256::new(), 0));
         }
         let (file, hasher, written) = open.as_mut().expect("a file is open");
@@ -481,8 +472,7 @@ async fn write_big_files(
         hasher.update(&bytes);
         *written += bytes.len() as u64;
 
-        let last = matches!(&entry.content, Content::Chunks { chunks, .. } if chunk_index + 1 == chunks.len());
-        if last {
+        if chunk_index + 1 == list.chunks.len() {
             let (file, hasher, written) = open.take().expect("a file is open");
             if written != entry.size || hex::encode(hasher.finalize()) != entry.sha256 {
                 return Err(Error::Corrupt(format!(
@@ -494,22 +484,6 @@ async fn write_big_files(
         }
     }
     Ok(count)
-}
-
-/// A chunk list must fit the file size, and chunks may not be bigger than
-/// lifeboat's chunk size, so a damaged entry cannot make us load a huge
-/// object into memory.
-pub(crate) fn check_chunk_list(entry: &FileEntry, chunk_size: u64, count: usize) -> Result<()> {
-    let fits = chunk_size > 0
-        && chunk_size <= CHUNK_SIZE
-        && entry.size.div_ceil(chunk_size) == count as u64;
-    if !fits {
-        return Err(Error::Corrupt(format!(
-            "{}: chunk list does not fit the file size",
-            entry.path
-        )));
-    }
-    Ok(())
 }
 
 /// The permission bits to restore: the stored ones, or (for entries written
@@ -628,21 +602,7 @@ fn temp_prefix(name: &str) -> String {
 /// Removes hidden restore folders left behind by a restore that was killed
 /// (its process id is no longer alive).
 fn remove_stale_temp_folders(parent: &Path, name: &str) {
-    let prefix = temp_prefix(name);
-    let Ok(items) = std::fs::read_dir(parent) else {
-        return;
-    };
-    for item in items.flatten() {
-        let file_name = item.file_name();
-        let Some(rest) = file_name.to_str().and_then(|n| n.strip_prefix(&prefix)) else {
-            continue;
-        };
-        let pid = rest.split('-').next().unwrap_or("");
-        let alive = !pid.is_empty() && Path::new("/proc").join(pid).exists();
-        if !alive {
-            let _ = std::fs::remove_dir_all(item.path());
-        }
-    }
+    local::remove_stale_temps(parent, &temp_prefix(name));
 }
 
 #[cfg(test)]

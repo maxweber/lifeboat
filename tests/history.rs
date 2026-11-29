@@ -114,10 +114,14 @@ async fn modify_delete_and_re_add_a_file() {
     }
 
     // Undo one file: cat an old version over the working copy and commit.
+    // (`cat --output` into the folder takes the folder lock, which an open
+    // `Folder` holds.)
+    drop(folder);
     let location = StoreLocation::parse(&url).unwrap();
     let report = cat_to_file(&location, "notes.md", Some(2), work.join("notes.md"))
         .await
         .unwrap();
+    let mut folder = Folder::open(&work).await.unwrap();
     assert_eq!(report.changed_in, 2);
     assert_eq!(report.commit, 2);
     assert_eq!(
@@ -216,9 +220,9 @@ async fn restore_every_older_commit() {
     let work = tmp.path().join("work");
     let (mut folder, _) = Folder::init(&work, &url).await.unwrap();
     // The folder as each commit saw it (minus ignored files); index = commit.
-    let mut expected: Vec<BTreeMap<String, Item>> = vec![BTreeMap::new()];
+    let mut expected: Vec<BTreeMap<String, FullItem>> = vec![BTreeMap::new()];
     let mut record = |ignored: &[&str]| {
-        let mut tree = snapshot(&work);
+        let mut tree = full_snapshot(&work);
         tree.retain(|path, _| !ignored.contains(&path.as_str()));
         expected.push(tree);
         format!("commit {}", expected.len() - 1)
@@ -276,7 +280,7 @@ async fn restore_every_older_commit() {
         let report = restore_copy(&url, &dir, number as u64).await.unwrap();
         assert_eq!(report.commit, number as u64);
         assert_eq!(report.files, tree.len(), "commit {number}");
-        assert_eq!(&snapshot(&dir), tree, "commit {number}");
+        assert_eq!(&full_snapshot(&dir), tree, "commit {number}");
         assert!(!dir.join(".lifeboat").exists(), "commit {number}");
         // A plain copy is not a lifeboat folder.
         assert!(matches!(
@@ -291,7 +295,7 @@ async fn restore_every_older_commit() {
     let empty = tmp.path().join("empty");
     std::fs::create_dir(&empty).unwrap();
     restore_copy(&url, &empty, 2).await.unwrap();
-    assert_eq!(snapshot(&empty), expected[2]);
+    assert_eq!(full_snapshot(&empty), expected[2]);
     assert!(matches!(
         restore_copy(&url, &empty, 3).await,
         Err(Error::TargetNotEmpty(_))
@@ -310,7 +314,7 @@ async fn restore_every_older_commit() {
     // The plain restore still gives the latest commit, connected.
     let latest = tmp.path().join("latest");
     assert_eq!(restore(&url, &latest).await.unwrap().commit, 6);
-    assert_eq!(snapshot(&latest), expected[6]);
+    assert_eq!(full_snapshot(&latest), expected[6]);
     assert!(Folder::open(&latest)
         .await
         .unwrap()
@@ -334,13 +338,13 @@ async fn clones_carry_the_history() {
     write(&golden_dir, "skills/email.md", "v1");
     write(&golden_dir, "model.bin", noise(CHUNK_SIZE as usize + 9, 5));
     golden.commit("one", &[]).await.unwrap();
-    trees.push(snapshot(&golden_dir));
+    trees.push(full_snapshot(&golden_dir));
     write(&golden_dir, "skills/email.md", "v2");
     golden.commit("two", &[]).await.unwrap();
-    trees.push(snapshot(&golden_dir));
+    trees.push(full_snapshot(&golden_dir));
     std::fs::remove_file(golden_dir.join("model.bin")).unwrap();
     golden.commit("three", &[]).await.unwrap();
-    trees.push(snapshot(&golden_dir));
+    trees.push(full_snapshot(&golden_dir));
     golden.checkpoint("v1").await.unwrap();
     // The golden agent moves on after the checkpoint.
     write(&golden_dir, "skills/email.md", "golden v4");
@@ -356,12 +360,12 @@ async fn clones_carry_the_history() {
     let mut hire = Folder::open(&hire_dir).await.unwrap();
     write(&hire_dir, "skills/email.md", "hire v4");
     hire.commit("hire four", &[]).await.unwrap();
-    trees.push(snapshot(&hire_dir));
+    trees.push(full_snapshot(&hire_dir));
 
     for (number, tree) in trees.iter().enumerate().skip(1) {
         let dir = tmp.path().join(format!("hire-at-{number}"));
         restore_copy(&hire_url, &dir, number as u64).await.unwrap();
-        assert_eq!(&snapshot(&dir), tree, "commit {number}");
+        assert_eq!(&full_snapshot(&dir), tree, "commit {number}");
     }
     assert_eq!(
         cat_bytes(&hire_url, "skills/email.md", Some(1))
@@ -551,17 +555,10 @@ async fn hostile_history_entries_are_refused() {
     std::fs::create_dir_all(&outside).unwrap();
     let target = outside.to_str().unwrap();
     let entry = serde_json::json!({
-        "path": ".lifeboat", "size": target.len(), "exec": false, "mtime_ns": 0,
-        "sha256": lifeboat_sha(target.as_bytes()), "kind": "symlink", "target": target
+        "kind": "symlink", "target": target, "mode": 0, "mtime_ns": 0, "commit": 1
     });
-    let mut value = b"LB1\n".to_vec();
-    value.extend(serde_json::to_vec(&entry).unwrap());
-    value.push(b'\n');
-    let key = [
-        b"version/.lifeboat\0".as_slice(),
-        format!("{:020}", 1).as_bytes(),
-    ]
-    .concat();
+    let value = serde_json::to_vec(&entry).unwrap();
+    let key = format!("version/.lifeboat\0{:020}", u64::MAX - 1).into_bytes();
     put_raw(&bucket, "agent", &[(key.as_slice(), value.as_slice())]).await;
 
     let copy = tmp.path().join("copy");
@@ -663,10 +660,10 @@ fn history_commands_in_json() {
     let (code, _, bytes) = run(&work, &["cat", "events/1.edn", "--commit", "1"]);
     assert_eq!(code, 0);
     assert_eq!(bytes, b"{:e 1}");
-    // cat --json needs --output.
+    // cat --json needs --output: wrong usage, exit code 2.
     let (code, err, _) = run(&work, &["--json", "cat", "events/1.edn", "--commit", "1"]);
-    assert_eq!(code, 1);
-    assert_eq!(err["error"]["kind"], "invalid");
+    assert_eq!(code, 2);
+    assert_eq!(err["error"]["kind"], "usage");
     let (code, report, _) = run(
         &work,
         &[
@@ -703,12 +700,9 @@ fn history_commands_in_json() {
         std::fs::read(work.join("back.edn")).unwrap(),
         b"{:e 1 :fixed true}"
     );
-    let (code, err, _) = run(&work, &["--json", "cat", "events/1.edn"]);
+    let (code, err, _) = run(&work, &["--json", "cat", "events/1.edn", "-o", "x"]);
     assert_eq!(code, 1);
-    let (code, err2, _) = run(&work, &["--json", "cat", "events/1.edn", "-o", "x"]);
-    assert_eq!(code, 1);
-    assert_eq!(err2["error"]["kind"], "file_not_found");
-    assert_eq!(err["error"]["kind"], "invalid");
+    assert_eq!(err["error"]["kind"], "file_not_found");
     let (code, err, _) = run(
         &work,
         &["--json", "cat", "events/1.edn", "--commit", "9", "-o", "x"],
@@ -746,4 +740,154 @@ fn history_commands_in_json() {
         b"{:e 1 :fixed true}"
     );
     assert!(!tmp.path().join("copy/.lifeboat").exists());
+}
+
+/// A clone of a format-1 store is refused before anything is created, so
+/// trying again gives the same answer (not "store exists").
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clone_of_a_format_1_store_leaves_nothing_behind() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bucket = tmp.path().join("bucket");
+    std::fs::create_dir_all(&bucket).unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new_with_prefix(&bucket).unwrap());
+    let db = Db::builder("db/old", store).build().await.unwrap();
+    let mut batch = slatedb::WriteBatch::new();
+    batch.put(b"meta", FORMAT_1_META);
+    let handle = db.write(batch).await.unwrap();
+    db.flush().await.unwrap();
+    handle.await_durable().await.unwrap();
+    let options = slatedb::config::CheckpointOptions {
+        name: Some("cp".into()),
+        ..Default::default()
+    };
+    db.create_checkpoint(slatedb::config::CheckpointScope::All, &options)
+        .await
+        .unwrap();
+    db.close().await.unwrap();
+
+    let src = StoreLocation::parse(&file_url(&bucket, "old")).unwrap();
+    let dst = StoreLocation::parse(&file_url(&bucket, "new")).unwrap();
+    for _ in 0..2 {
+        let err = clone_store(&src, &dst, "cp").await.unwrap_err();
+        assert_eq!(err.kind(), "unsupported_format", "{err}");
+    }
+    assert!(!bucket.join("db/new").exists());
+}
+
+/// Paths that share a prefix, unicode, odd bytes, permission bits and
+/// modification times: `restore --commit N` and `cat --commit N` give
+/// exactly the state at N, also after a partial commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn odd_paths_modes_and_mtimes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let url = file_url(&tmp.path().join("bucket"), "agent");
+    let work = tmp.path().join("work");
+    let (mut folder, _) = Folder::init(&work, &url).await.unwrap();
+    let mut trees = vec![BTreeMap::new()];
+    let set_mode = |rel: &str, mode: u32| {
+        std::fs::set_permissions(work.join(rel), std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+
+    write(&work, "a", "a file");
+    write(&work, "a.b", "a.b");
+    write(&work, "a-b", "a-b");
+    write(&work, "a b", "a space b");
+    write(&work, "\u{e4}.txt", "nfc");
+    write(&work, "a\u{308}.txt", "nfd");
+    write(&work, "\u{65e5}\u{672c}/\u{8a9e}.md", "jp");
+    write(&work, "new\nline", "nl");
+    write(&work, "back\\slash", "bs");
+    write(&work, "secret", "s");
+    set_mode("secret", 0o600);
+    write(&work, "odd", "o");
+    set_mode("odd", 0o751);
+    folder.commit("1", &[]).await.unwrap();
+    trees.push(full_snapshot(&work));
+    // `a` becomes the folder `a/`.
+    std::fs::remove_file(work.join("a")).unwrap();
+    write(&work, "a/b", "inside a");
+    write(&work, "a.b", "a.b v2");
+    set_mode("secret", 0o400);
+    folder.commit("2", &[]).await.unwrap();
+    trees.push(full_snapshot(&work));
+    // Back to the file `a`; a deleted file; a link to a unicode name.
+    std::fs::remove_dir_all(work.join("a")).unwrap();
+    write(&work, "a", "a file again");
+    std::fs::remove_file(work.join("a\u{308}.txt")).unwrap();
+    std::os::unix::fs::symlink("\u{e4}.txt", work.join("l\u{e4}nk")).unwrap();
+    folder.commit("3", &[]).await.unwrap();
+    trees.push(full_snapshot(&work));
+    // A partial commit of one path only.
+    write(&work, "a-b", "a-b v4");
+    write(&work, "a b", "not committed in 4");
+    folder.commit("4", &["a-b".into()]).await.unwrap();
+    let mut t4 = trees[3].clone();
+    t4.insert("a-b".into(), full_snapshot(&work)["a-b"].clone());
+    trees.push(t4);
+    drop(folder);
+
+    let location = StoreLocation::parse(&url).unwrap();
+    for (n, tree) in trees.iter().enumerate().skip(1) {
+        let dir = tmp.path().join(format!("at-{n}"));
+        restore_copy(&url, &dir, n as u64).await.unwrap();
+        assert_eq!(&full_snapshot(&dir), tree, "restore --commit {n}");
+        for (path, item) in tree {
+            let mut out = Vec::new();
+            cat(&location, path, Some(n as u64), &mut out)
+                .await
+                .unwrap();
+            match item {
+                FullItem::File { bytes, .. } => assert_eq!(&out, bytes, "cat {path:?} @{n}"),
+                FullItem::Link(t) => assert_eq!(out, t.as_bytes(), "cat link {path:?} @{n}"),
+            }
+        }
+    }
+    use Change::*;
+    assert_eq!(
+        changes(&url, "a").await,
+        vec![(3, Added), (2, Deleted), (1, Added)]
+    );
+    assert_eq!(changes(&url, "a/b").await, vec![(3, Deleted), (2, Added)]);
+}
+
+/// `log -n 0` shows nothing; `log <folder>` says that it takes a file.
+#[test]
+fn log_edge_cases_in_the_cli() {
+    use std::process::Command;
+    let run = |dir: &Path, args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_lifeboat"))
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap(),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let url = file_url(&tmp.path().join("bucket"), "agent");
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    assert_eq!(run(&work, &["init", &url]).0, 0);
+    write(&work, "events/1.edn", "{:e 1}");
+    assert_eq!(run(&work, &["commit", "-m", "one"]).0, 0);
+
+    assert_eq!(
+        run(&work, &["log", "-n", "0", "events/1.edn"]),
+        (0, String::new(), String::new())
+    );
+    assert_eq!(
+        run(&work, &["log", "-n", "0"]),
+        (0, String::new(), String::new())
+    );
+    let (code, out, _) = run(&work, &["log", "nope.md"]);
+    assert_eq!((code, out.as_str()), (0, "No commit has stored nope.md.\n"));
+    let (code, _, err) = run(&work, &["log", "events"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("events is a folder"), "{err}");
+    let (code, _, err) = run(&work, &["cat", "events"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("it is a folder"), "{err}");
 }

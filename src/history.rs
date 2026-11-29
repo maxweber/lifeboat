@@ -1,28 +1,27 @@
 //! Reading older versions of files: `lifeboat log <path>` and
 //! `lifeboat cat <path> [--commit N]`.
 //!
-//! Every commit writes, next to the latest entry `file/<path>`, a history
-//! entry `version/<path>\0<commit>` for each path it added, changed or
-//! deleted (see [`crate::format`]). The versions of one path sit next to
-//! each other, oldest first, so one short scan finds them all.
+//! Every commit writes a small entry `version/<path>\0<inverted number>`
+//! for each path it added, changed or deleted (see [`crate::format`]). The
+//! entries of one path sit next to each other, newest first, so the newest
+//! versions are found without reading the older ones.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use slatedb::bytes::Bytes;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use crate::chunks::{self, PARALLEL_TRANSFERS};
 use crate::error::{Error, IoContext, Result};
-use crate::format::{decode_version, parse_version_key, sha256_hex, Content, FileEntry, Version};
-use crate::local::{self, now_ns};
+use crate::format::{Content, FileEntry, Stored};
+use crate::local::{self, now_ns, FolderLock};
 use crate::location::StoreLocation;
-use crate::restore::{check_chunk_list, create_new, restore_mode};
+use crate::restore::{create_new, restore_mode};
 use crate::scan::normalize_paths;
-use crate::store::Reader;
+use crate::store::{Reader, PARALLEL_READS};
 
 /// What a commit did to one path.
 #[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,60 +91,60 @@ pub fn stored_path(given: &str) -> Result<String> {
 }
 
 /// The versions of `path` in the store, newest first; at most `limit`
-/// (all when `None`). A path the store never held has no versions.
+/// (all when `None`). A path the store never held has no versions; a
+/// folder is refused (only files are stored).
+///
+/// Reads at most `limit + 1` small history entries (the one after the last
+/// shown tells whether that one was added or modified), then each shown
+/// commit's object for its time and message.
 pub async fn file_log(
     location: &StoreLocation,
     path: &str,
     limit: Option<usize>,
 ) -> Result<FileLog> {
-    let reader = Reader::open(location).await?;
+    let reader = Reader::open_protected(location).await?;
     let result = read_file_log(&reader, path, limit).await;
     reader.close().await?;
     result
 }
 
 async fn read_file_log(reader: &Reader, path: &str, limit: Option<usize>) -> Result<FileLog> {
-    // One pass over the path's history, oldest first. Whether a version
-    // was "added" or "modified" follows from the version before it.
-    let mut found: Vec<(u64, Change, Option<u64>, Option<String>)> = Vec::new();
-    let mut iter = reader.versions(path).await?;
-    while let Some(kv) = iter.next().await? {
-        let (stored, number) = parse_version_key(&kv.key)?;
-        if stored != path {
-            return Err(Error::Corrupt(format!("history of {path} holds {stored}")));
-        }
-        let existed = matches!(found.last(), Some((_, c, _, _)) if *c != Change::Deleted);
-        found.push(match decode_version(&kv.value)? {
-            Version::Deleted => (number, Change::Deleted, None, None),
-            Version::File(entry, _) => {
-                let change = if existed {
-                    Change::Modified
-                } else {
-                    Change::Added
-                };
-                (number, change, Some(entry.size), Some(entry.sha256))
-            }
-        });
+    let found = reader
+        .versions(path, limit.map(|l| l.saturating_add(1)))
+        .await?;
+    if found.is_empty() && limit != Some(0) && reader.has_paths_under(path).await? {
+        return Err(Error::Invalid(format!(
+            "{path} is a folder; lifeboat log takes a file path"
+        )));
     }
-    found.reverse();
-    if let Some(limit) = limit {
-        found.truncate(limit);
-    }
-    let mut versions = Vec::with_capacity(found.len());
-    for (number, change, size, sha256) in found {
-        let record = reader
-            .commit(number)
-            .await?
-            .ok_or_else(|| Error::Corrupt(format!("commit {number} of {path} has no record")))?;
-        versions.push(FileVersion {
-            number,
-            time: record.time,
-            message: record.message,
-            change,
-            size,
-            sha256,
-        });
-    }
+    let shown = limit.unwrap_or(found.len()).min(found.len());
+    let versions = (0..shown).map(|i| {
+        let (number, stored) = &found[i];
+        let existed_before = found
+            .get(i + 1)
+            .is_some_and(|(_, older)| *older != Stored::Deleted);
+        let change = match stored {
+            Stored::Deleted => Change::Deleted,
+            _ if existed_before => Change::Modified,
+            _ => Change::Added,
+        };
+        (*number, change, stored.size_and_sha256())
+    });
+    let versions = futures::stream::iter(versions)
+        .map(|(number, change, content)| async move {
+            let (_, commit) = reader.commit_by_number(number).await?;
+            Ok::<_, Error>(FileVersion {
+                number,
+                time: commit.time,
+                message: commit.message,
+                change,
+                size: content.as_ref().map(|(size, _)| *size),
+                sha256: content.map(|(_, sha)| sha),
+            })
+        })
+        .buffered(PARALLEL_READS)
+        .try_collect()
+        .await?;
     Ok(FileLog {
         path: path.to_string(),
         versions,
@@ -155,7 +154,6 @@ async fn read_file_log(reader: &Reader, path: &str, limit: Option<usize>) -> Res
 /// One version of a file, found in the history.
 struct Found {
     entry: FileEntry,
-    inline: Bytes,
     commit: u64,
     changed_in: u64,
 }
@@ -175,15 +173,8 @@ impl Found {
 }
 
 /// Finds `path` as it was at commit `commit` (the latest when `None`).
-async fn find(location: &StoreLocation, path: &str, commit: Option<u64>) -> Result<Found> {
-    let reader = Reader::open(location).await?;
-    let result = find_in(&reader, path, commit).await;
-    reader.close().await?;
-    result
-}
-
-async fn find_in(reader: &Reader, path: &str, commit: Option<u64>) -> Result<Found> {
-    let latest = reader.head().await?.commit;
+async fn find(reader: &Reader, path: &str, commit: Option<u64>) -> Result<Found> {
+    let (_, latest) = reader.head_and_number().await?;
     let number = commit.unwrap_or(latest);
     if commit.is_some() && (number == 0 || number > latest) {
         return Err(Error::CommitNotFound {
@@ -196,33 +187,24 @@ async fn find_in(reader: &Reader, path: &str, commit: Option<u64>) -> Result<Fou
         commit: number,
         why,
     };
-    let Some((key, value)) = reader.version_at(path, number).await? else {
-        let why = match reader.first_version_after(path, number).await? {
-            Some(key) => format!(
-                "it was first committed in commit {}",
-                parse_version_key(&key)?.1
-            ),
-            None => "no commit has stored it".to_string(),
-        };
-        return Err(not_found(why));
-    };
-    let (stored, changed_in) = parse_version_key(&key)?;
-    match decode_version(&value)? {
-        Version::Deleted => Err(not_found(format!("it was deleted in commit {changed_in}"))),
-        Version::File(entry, inline) => {
-            if stored != path || entry.path != path {
-                return Err(Error::Corrupt(format!(
-                    "history of {path} holds {}",
-                    entry.path
-                )));
-            }
-            let inline = value.slice_ref(inline);
-            Ok(Found {
-                entry,
-                inline,
-                commit: number,
-                changed_in,
-            })
+    match reader.version_at(path, number).await? {
+        Some((changed_in, Stored::Deleted)) => {
+            Err(not_found(format!("it was deleted in commit {changed_in}")))
+        }
+        Some((changed_in, stored)) => Ok(Found {
+            entry: stored.entry(path, Vec::new()).expect("not a delete"),
+            commit: number,
+            changed_in,
+        }),
+        None => {
+            let why = match reader.first_version_after(path, number).await? {
+                Some(first) => format!("it was first committed in commit {first}"),
+                None if reader.has_paths_under(path).await? => {
+                    "it is a folder; give a file path".to_string()
+                }
+                None => "no commit has stored it".to_string(),
+            };
+            Err(not_found(why))
         }
     }
 }
@@ -238,30 +220,40 @@ pub async fn cat<W: AsyncWrite + Unpin>(
     commit: Option<u64>,
     out: &mut W,
 ) -> Result<CatReport> {
-    let found = find(location, path, commit).await?;
-    let stdout = Path::new("<output>");
-    match &found.entry.content {
-        Content::Symlink { target } => {
-            check_inline(&found.entry, target.as_bytes())?;
-            out.write_all(target.as_bytes()).await.at(stdout)?;
+    let reader = Reader::open_protected(location).await?;
+    let result = async {
+        let found = find(&reader, path, commit).await?;
+        let name = Path::new("<output>");
+        match &found.entry.content {
+            Content::Symlink { target } => {
+                out.write_all(target.as_bytes()).await.at(name)?;
+            }
+            _ => write_content(&reader, location, &found.entry, out, name).await?,
         }
-        _ => write_content(location, &found, out, stdout).await?,
+        out.flush().await.at(name)?;
+        Ok(found.report(None))
     }
-    out.flush().await.at(stdout)?;
-    Ok(found.report(None))
+    .await;
+    reader.close().await?;
+    result
 }
 
 /// Like [`cat`], but into the file `output`, all or nothing: the content
-/// goes into a hidden file next to `output`, which replaces `output` only
-/// when it is complete and checked. The file gets the stored permission
-/// bits. A symbolic link is recreated as a link.
+/// goes into a hidden file first, which replaces `output` only when it is
+/// complete and checked. The file gets the stored permission bits; a
+/// symbolic link is recreated as a link.
+///
+/// When `output` lies inside a connected lifeboat folder, the hidden file
+/// is in that folder's `.lifeboat/tmp/` (never committed, removed by the
+/// next such command if this one is interrupted), and the folder lock is
+/// held meanwhile, so a commit never sees a half-written file. Elsewhere it
+/// is `.<name>.lifeboat-cat-<pid>-<time>` next to `output`.
 pub async fn cat_to_file(
     location: &StoreLocation,
     path: &str,
     commit: Option<u64>,
     output: impl AsRef<Path>,
 ) -> Result<CatReport> {
-    let found = find(location, path, commit).await?;
     let target = std::path::absolute(output.as_ref()).at(output.as_ref())?;
     let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else {
         return Err(Error::Invalid(format!(
@@ -269,59 +261,86 @@ pub async fn cat_to_file(
             target.display()
         )));
     };
-    let temp = parent.join(format!(
-        ".{}.lifeboat-cat-{}-{}",
-        name.to_string_lossy(),
-        std::process::id(),
-        now_ns()
-    ));
-    let written = write_file(location, &found, &temp).await.and_then(|()| {
+    let name = name.to_string_lossy().into_owned();
+    let (temp, _lock) = match local::find_folder(parent).ok() {
+        Some(host) => {
+            let lock = FolderLock::acquire(&host).await?;
+            let tmp = local::fresh_tmp_dir(&host)?;
+            let temp = tmp.join(format!("cat-{}-{}", std::process::id(), now_ns()));
+            (temp, Some(lock))
+        }
+        None => {
+            let prefix = format!(".{name}.lifeboat-cat-");
+            local::remove_stale_temps(parent, &prefix);
+            let temp = parent.join(format!("{prefix}{}-{}", std::process::id(), now_ns()));
+            (temp, None)
+        }
+    };
+    let reader = Reader::open_protected(location).await?;
+    let written = async {
+        let found = find(&reader, path, commit).await?;
+        write_file(&reader, location, &found.entry, &temp).await?;
         std::fs::rename(&temp, &target).at(&target)?;
-        local::sync_dir(parent)
-    });
+        local::sync_dir(parent)?;
+        Ok::<_, Error>(found)
+    }
+    .await;
+    let closed = reader.close().await;
     if written.is_err() {
         // Best effort: the hidden file is ours alone.
         let _ = std::fs::remove_file(&temp);
     }
-    written?;
+    let found = written?;
+    closed?;
     Ok(found.report(Some(target.display().to_string())))
 }
 
 /// Writes one found version into the new file (or link) `path`.
-async fn write_file(location: &StoreLocation, found: &Found, path: &Path) -> Result<()> {
-    if let Content::Symlink { target } = &found.entry.content {
-        check_inline(&found.entry, target.as_bytes())?;
+async fn write_file(
+    reader: &Reader,
+    location: &StoreLocation,
+    entry: &FileEntry,
+    path: &Path,
+) -> Result<()> {
+    if let Content::Symlink { target } = &entry.content {
         return std::os::unix::fs::symlink(target, path).at(path);
     }
-    let mut file = create_new(path, &found.entry).await?;
-    write_content(location, found, &mut file, path).await?;
+    let mut file = create_new(path, entry).await?;
+    write_content(reader, location, entry, &mut file, path).await?;
     file.flush().await.at(path)?;
     let file = file.into_std().await;
-    file.set_permissions(std::fs::Permissions::from_mode(restore_mode(&found.entry)))
+    file.set_permissions(std::fs::Permissions::from_mode(restore_mode(entry)))
         .at(path)?;
     file.sync_all().at(path)
 }
 
-/// Writes a file's bytes (inline, or downloaded chunk by chunk) to `out`,
-/// checking sizes and hashes the way restore does.
+/// Writes a file's bytes (from `blob/`, or downloaded chunk by chunk) to
+/// `out`, checking sizes and hashes the way restore does.
 async fn write_content<W: AsyncWrite + Unpin>(
+    reader: &Reader,
     location: &StoreLocation,
-    found: &Found,
+    entry: &FileEntry,
     out: &mut W,
     name: &Path,
 ) -> Result<()> {
-    let entry = &found.entry;
-    let Content::Chunks { chunk_size, chunks } = &entry.content else {
-        check_inline(entry, &found.inline)?;
-        return out.write_all(&found.inline).await.at(name);
-    };
-    check_chunk_list(entry, *chunk_size, chunks.len())?;
+    if matches!(entry.content, Content::Inline) {
+        let bytes = reader.blob(&entry.sha256).await?;
+        if bytes.len() as u64 != entry.size {
+            return Err(Error::Corrupt(format!(
+                "{} does not match its size",
+                entry.path
+            )));
+        }
+        return out.write_all(&bytes).await.at(name);
+    }
+    let list = reader
+        .chunklist(&entry.path, &entry.sha256, entry.size)
+        .await?;
     let store = location.root().clone();
-    let mut downloads = futures::stream::iter(chunks.iter().enumerate())
-        .map(|(index, sha256)| {
+    let mut downloads = futures::stream::iter(list.chunks)
+        .map(|chunk| {
             let store = store.clone();
-            let len = (*chunk_size).min(entry.size - index as u64 * chunk_size);
-            async move { chunks::download(&store, sha256, len).await }
+            async move { chunks::download(&store, &chunk.sha256, chunk.size).await }
         })
         .buffered(PARALLEL_TRANSFERS);
     let mut hasher = Sha256::new();
@@ -333,17 +352,6 @@ async fn write_content<W: AsyncWrite + Unpin>(
         written += bytes.len() as u64;
     }
     if written != entry.size || hex::encode(hasher.finalize()) != entry.sha256 {
-        return Err(Error::Corrupt(format!(
-            "{} does not match its hash",
-            entry.path
-        )));
-    }
-    Ok(())
-}
-
-/// Inline bytes (or a link target) must match the entry's size and hash.
-fn check_inline(entry: &FileEntry, bytes: &[u8]) -> Result<()> {
-    if bytes.len() as u64 != entry.size || sha256_hex(bytes) != entry.sha256 {
         return Err(Error::Corrupt(format!(
             "{} does not match its hash",
             entry.path

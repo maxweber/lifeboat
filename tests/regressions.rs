@@ -300,15 +300,19 @@ async fn local_files_are_complete_json() {
     assert!(!work.join(".lifeboat/state.tmp").exists());
 }
 
-/// Writes a raw entry into a store, the way a hostile writer could.
-async fn plant_entry(bucket: &std::path::Path, key: &str, entry: serde_json::Value) {
-    let mut value = b"LB1\n".to_vec();
-    value.extend(serde_json::to_vec(&entry).unwrap());
-    value.push(b'\n');
+/// The history key of `path` in commit `number`, as lifeboat writes it.
+fn version_key(path: &str, number: u64) -> Vec<u8> {
+    format!("version/{path}\0{:020}", u64::MAX - number).into_bytes()
+}
+
+/// Writes raw keys into a store, the way a hostile writer could.
+async fn plant(bucket: &std::path::Path, pairs: &[(Vec<u8>, Vec<u8>)]) {
     let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new_with_prefix(bucket).unwrap());
     let db = Db::builder("db/agent", store).build().await.unwrap();
     let mut batch = slatedb::WriteBatch::new();
-    batch.put(key, value);
+    for (key, value) in pairs {
+        batch.put(key, value);
+    }
     let handle = db.write(batch).await.unwrap();
     db.flush().await.unwrap();
     handle.await_durable().await.unwrap();
@@ -332,10 +336,10 @@ async fn hostile_dot_lifeboat_entry_is_refused() {
     write(&outside, "config.json", "victim's own config");
     let target = outside.to_str().unwrap().to_string();
     let entry = serde_json::json!({
-        "path": ".lifeboat", "size": target.len(), "exec": false, "mtime_ns": 0,
-        "sha256": "00", "kind": "symlink", "target": target
+        "kind": "symlink", "target": target, "mode": 0, "mtime_ns": 0, "commit": 1
     });
-    plant_entry(&bucket, "file/.lifeboat", entry).await;
+    let value = serde_json::to_vec(&entry).unwrap();
+    plant(&bucket, &[(version_key(".lifeboat", 1), value)]).await;
 
     let restored = tmp.path().join("restored");
     let err = restore(&url, &restored).await.unwrap_err();
@@ -518,11 +522,25 @@ async fn oversized_chunk_entries_are_refused() {
     folder.commit("one", &[]).await.unwrap();
     drop(folder);
     let huge: u64 = 1 << 40;
+    let sha = "1".repeat(64);
     let entry = serde_json::json!({
-        "path": "huge.bin", "size": huge, "exec": false, "mtime_ns": 0,
-        "sha256": "00", "kind": "chunks", "chunk_size": huge, "chunks": ["00"]
+        "kind": "chunks", "sha256": sha, "size": huge, "mode": 420, "mtime_ns": 0, "commit": 1
     });
-    plant_entry(&bucket, "file/huge.bin", entry).await;
+    let list = serde_json::json!({"chunks": [{"sha256": sha, "size": huge}]});
+    plant(
+        &bucket,
+        &[
+            (
+                version_key("huge.bin", 1),
+                serde_json::to_vec(&entry).unwrap(),
+            ),
+            (
+                format!("chunklist/{sha}").into_bytes(),
+                serde_json::to_vec(&list).unwrap(),
+            ),
+        ],
+    )
+    .await;
     let err = restore(&url, tmp.path().join("r")).await.unwrap_err();
     assert!(
         err.to_string().contains("chunk list does not fit"),

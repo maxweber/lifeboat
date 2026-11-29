@@ -1,22 +1,28 @@
 //! The SlateDB side of a store: opening its database for writing or
-//! reading, writing a commit, listing commits, reading the history,
+//! reading, writing a commit, reading commits and the history,
 //! checkpoints and clones.
 
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
+use futures::{StreamExt, TryStreamExt};
 use serde::Serialize;
 use slatedb::admin::{Admin, CloneSourceSpec};
 use slatedb::bytes::Bytes;
 use slatedb::config::{
-    CheckpointOptions, CheckpointScope, GarbageCollectorOptions, ScanOptions, Settings,
+    CheckpointOptions, CheckpointScope, DbReaderOptions, GarbageCollectorOptions, ScanOptions,
+    Settings,
 };
-use slatedb::{Db, DbIterator, DbReader, DbReaderMode, IterationOrder, WriteBatch};
+use slatedb::{Db, DbReader, DbReaderMode, IterationOrder, WriteBatch};
 
+use crate::cache::ReadCache;
 use crate::error::{Error, Result};
 use crate::format::{
-    commit_key, version_prefix, version_suffix, CommitRecord, Head, CHUNK_SIZE, COMMIT_PREFIX,
-    FILE_PREFIX, FORMAT_VERSION, HEAD_KEY, META_KEY, VERSION_PREFIX,
+    blob_key, chunklist_key, commit_key, decode_version, inverted, is_sha256_hex, number_key,
+    parse_number_key, parse_version_key, sha256_hex, version_group_end, version_key,
+    version_prefix, ChunkList, CommitObject, CommitRecord, Stored, FORMAT_VERSION, HEAD_KEY,
+    META_KEY, NUMBER_PREFIX, VERSION_PREFIX,
 };
 use crate::location::StoreLocation;
 
@@ -51,8 +57,11 @@ fn writer_settings() -> Settings {
 }
 
 /// Deletes SlateDB files the store no longer needs (old write-ahead log
-/// files, compacted tables, old manifests). Files younger than 5 minutes
-/// are kept, so readers that are still busy are safe. Never touches chunks.
+/// files, compacted tables, old manifests). A table file is deleted only
+/// when neither the newest manifest nor any checkpoint refers to it and it
+/// was created more than 5 minutes ago. The age is the file's, not that of
+/// the last read, so long reads protect themselves with a checkpoint (see
+/// [`Reader::open_protected`]). Never touches chunks.
 pub(crate) async fn collect_garbage(location: &StoreLocation) -> Result<()> {
     let admin = Admin::builder(location.db_path(), location.root().clone()).build();
     admin
@@ -93,6 +102,24 @@ where
         Some(format) => Err(unsupported(format.to_string())),
         None => Err(Error::Corrupt("meta has no format version".into())),
     }
+}
+
+/// Reads `head`: the newest commit's SHA-256, or `None` before the first
+/// commit.
+fn decode_head(value: Option<Bytes>) -> Result<Option<String>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    match std::str::from_utf8(&value) {
+        Ok(sha) if is_sha256_hex(sha) => Ok(Some(sha.to_string())),
+        _ => Err(Error::Corrupt("head is not a commit hash".into())),
+    }
+}
+
+/// Decodes a stored commit object, which must exist.
+fn decode_commit(sha256: &str, value: Option<Bytes>) -> Result<CommitObject> {
+    let value = value.ok_or_else(|| Error::Corrupt(format!("commit {sha256} is missing")))?;
+    CommitObject::decode(sha256, &value)
 }
 
 /// The store opened for writing. Only one writer can be active per store:
@@ -159,9 +186,14 @@ impl Writer {
         self.epoch
     }
 
-    /// The latest commit number and its writer (commit 0 when there is none).
-    pub(crate) async fn head(&self) -> Result<Head> {
+    /// The newest commit's SHA-256 (`None` before the first commit).
+    pub(crate) async fn head(&self) -> Result<Option<String>> {
         decode_head(self.db.get(HEAD_KEY).await?)
+    }
+
+    /// The commit object stored under `sha256`.
+    pub(crate) async fn commit(&self, sha256: &str) -> Result<CommitObject> {
+        decode_commit(sha256, self.db.get(commit_key(sha256)).await?)
     }
 
     /// Writes a batch atomically and waits until it is durable in object
@@ -202,30 +234,75 @@ impl Writer {
     }
 }
 
-/// How many bytes one request fetches while scanning the whole history.
-/// SlateDB's default is one table block (a few KiB) per request; the
-/// history can be large, so fewer, bigger requests are cheaper.
-const HISTORY_READ_AHEAD: usize = CHUNK_SIZE as usize;
+/// How many bytes one request fetches while scanning the history of all
+/// paths. SlateDB's default is one table block (a few KiB) per request.
+const HISTORY_READ_AHEAD: usize = 1024 * 1024;
 
-/// The store opened read-only. Reading never changes the store and never
-/// fences a writer.
+/// The same while scanning the history of one path or the commit list:
+/// enough for hundreds of entries, small enough to not waste a download
+/// when only a few are needed.
+const SHORT_READ_AHEAD: usize = 64 * 1024;
+
+/// How many small objects (commits, blobs, chunk lists) are read at once.
+pub(crate) const PARALLEL_READS: usize = 16;
+
+/// How a protected reader keeps its checkpoint: SlateDB refreshes it when
+/// half of its lifetime has passed, and replaces it with one of the newest
+/// state when it looks for a newer manifest. lifeboat reads the history
+/// (the only long scan) right after opening, well within the first poll.
+const PROTECTED_POLL: Duration = Duration::from_secs(60);
+const PROTECTED_LIFETIME: Duration = Duration::from_secs(10 * 60);
+
+fn scan_options(read_ahead: usize) -> ScanOptions {
+    ScanOptions {
+        read_ahead_bytes: read_ahead,
+        ..ScanOptions::default()
+    }
+}
+
+/// The store opened read-only. Reading never changes the store's data and
+/// never fences a writer.
 pub(crate) struct Reader {
     reader: DbReader,
     unfinished: bool,
 }
 
 impl Reader {
-    /// Opens an existing store for reading. A store in another storage
+    /// Opens an existing store for short reads. A store in another storage
     /// format is refused with [`Error::UnsupportedFormat`].
+    ///
+    /// "Follow latest" reads the newest state and writes nothing (no
+    /// checkpoint). It suits reads of a few keys; see
+    /// [`Self::open_protected`] for long ones.
     pub(crate) async fn open(location: &StoreLocation) -> Result<Self> {
+        Self::open_with(location, DbReaderMode::FollowLatest).await
+    }
+
+    /// Opens an existing store for long reads (restore, `log`, `cat`).
+    ///
+    /// SlateDB's cleanup deletes a table file once no manifest or
+    /// checkpoint refers to it and it is older than 5 minutes, however long
+    /// a reader has been using it. So this reader keeps its own expiring
+    /// checkpoint (a small change to the store's manifest), refreshed while
+    /// it is open and removed when it closes. A reader that is killed
+    /// leaves the checkpoint behind until it expires (10 minutes).
+    pub(crate) async fn open_protected(location: &StoreLocation) -> Result<Self> {
+        Self::open_with(location, DbReaderMode::ManagedCheckpoint).await
+    }
+
+    async fn open_with(location: &StoreLocation, mode: DbReaderMode) -> Result<Self> {
         if current_epoch(location).await?.is_none() {
             return Err(Error::StoreNotFound(location.url().to_string()));
         }
-        // "Follow latest" reads the newest state and writes nothing (no
-        // reader checkpoint). Our reads are short, far below SlateDB's
-        // 5-minute minimum age before old files may be cleaned up.
+        let options = DbReaderOptions {
+            manifest_poll_interval: PROTECTED_POLL,
+            checkpoint_lifetime: PROTECTED_LIFETIME,
+            ..DbReaderOptions::default()
+        };
         let reader = DbReader::builder(location.db_path(), location.root().clone())
-            .with_reader_mode(DbReaderMode::FollowLatest)
+            .with_reader_mode(mode)
+            .with_options(options)
+            .with_db_cache(Arc::new(ReadCache::default()), 0)
             .build()
             .await?;
         let format = async {
@@ -251,114 +328,229 @@ impl Reader {
         self.unfinished
     }
 
-    /// The latest commit number and its writer (commit 0 when there is none).
-    pub(crate) async fn head(&self) -> Result<Head> {
+    /// The newest commit's SHA-256 (`None` before the first commit).
+    pub(crate) async fn head(&self) -> Result<Option<String>> {
         decode_head(self.reader.get(HEAD_KEY).await?)
     }
 
-    /// Iterates over all `file/` entries, in path order.
-    pub(crate) async fn files(&self) -> Result<DbIterator> {
-        Ok(self.reader.scan_prefix(FILE_PREFIX, ..).await?)
-    }
-
-    /// The commit record of commit `number`, if there is one.
-    pub(crate) async fn commit(&self, number: u64) -> Result<Option<CommitRecord>> {
-        match self.reader.get(commit_key(number)).await? {
-            None => Ok(None),
-            Some(value) => serde_json::from_slice(&value)
-                .map(Some)
-                .map_err(|e| Error::Corrupt(format!("commit record: {e}"))),
+    /// The newest commit's SHA-256 and number (`(None, 0)` before the first
+    /// commit).
+    pub(crate) async fn head_and_number(&self) -> Result<(Option<String>, u64)> {
+        match self.head().await? {
+            None => Ok((None, 0)),
+            Some(sha) => {
+                let number = self.commit(&sha).await?.number;
+                Ok((Some(sha), number))
+            }
         }
     }
 
-    /// Iterates over the history of `path`, oldest first. Keys are
-    /// `version/<path>\0<commit>`, values file entries or tombstones.
-    pub(crate) async fn versions(&self, path: &str) -> Result<DbIterator> {
-        Ok(self.reader.scan_prefix(version_prefix(path), ..).await?)
+    /// The commit object stored under `sha256`.
+    pub(crate) async fn commit(&self, sha256: &str) -> Result<CommitObject> {
+        decode_commit(sha256, self.reader.get(commit_key(sha256)).await?)
     }
 
-    /// The newest history entry of `path` from commit `number` or before:
-    /// its key and value.
-    pub(crate) async fn version_at(
-        &self,
-        path: &str,
-        number: u64,
-    ) -> Result<Option<(Bytes, Bytes)>> {
-        let options = ScanOptions {
-            order: IterationOrder::Descending,
-            ..ScanOptions::default()
-        };
-        let mut iter = self
+    /// The SHA-256 of commit `number`, from the `number/` index.
+    pub(crate) async fn commit_sha(&self, number: u64) -> Result<String> {
+        let value = self
             .reader
-            .scan_prefix_with_options(version_prefix(path), ..=version_suffix(number), &options)
-            .await?;
-        Ok(iter.next().await?.map(|kv| (kv.key, kv.value)))
+            .get(number_key(number))
+            .await?
+            .ok_or_else(|| Error::Corrupt(format!("commit {number} is not in the index")))?;
+        match std::str::from_utf8(&value) {
+            Ok(sha) if is_sha256_hex(sha) => Ok(sha.to_string()),
+            _ => Err(Error::Corrupt(format!(
+                "index entry of commit {number} is not a commit hash"
+            ))),
+        }
     }
 
-    /// The key of the oldest history entry of `path` after commit `number`.
-    pub(crate) async fn first_version_after(
-        &self,
-        path: &str,
-        number: u64,
-    ) -> Result<Option<Bytes>> {
-        let mut iter = self
-            .reader
-            .scan_prefix(
-                version_prefix(path),
-                version_suffix(number.saturating_add(1))..,
-            )
-            .await?;
-        Ok(iter.next().await?.map(|kv| kv.key))
-    }
-
-    /// Iterates over the whole history of every path, sorted by path, and
-    /// for each path oldest first.
-    pub(crate) async fn all_versions(&self) -> Result<DbIterator> {
-        let options = ScanOptions {
-            read_ahead_bytes: HISTORY_READ_AHEAD,
-            ..ScanOptions::default()
-        };
-        Ok(self
-            .reader
-            .scan_prefix_with_options(VERSION_PREFIX, .., &options)
-            .await?)
+    /// The commit object of commit `number` (checked against the number).
+    pub(crate) async fn commit_by_number(&self, number: u64) -> Result<(String, CommitObject)> {
+        let sha = self.commit_sha(number).await?;
+        let commit = self.commit(&sha).await?;
+        if commit.number != number {
+            return Err(Error::Corrupt(format!(
+                "index entry of commit {number} points to commit {}",
+                commit.number
+            )));
+        }
+        Ok((sha, commit))
     }
 
     /// The newest `limit` commits (all when `None`), newest first.
     pub(crate) async fn commits(&self, limit: Option<usize>) -> Result<Vec<CommitRecord>> {
+        let mut numbers = Vec::new();
+        let mut iter = self
+            .reader
+            .scan_prefix_with_options(NUMBER_PREFIX, .., &scan_options(SHORT_READ_AHEAD))
+            .await?;
+        while limit.is_none_or(|l| numbers.len() < l) {
+            let Some(kv) = iter.next().await? else {
+                break;
+            };
+            numbers.push(parse_number_key(&kv.key)?);
+        }
+        drop(iter);
+        futures::stream::iter(numbers)
+            .map(|number| async move {
+                let (sha, commit) = self.commit_by_number(number).await?;
+                Ok::<_, Error>(commit.record(&sha))
+            })
+            .buffered(PARALLEL_READS)
+            .try_collect()
+            .await
+    }
+
+    /// The newest `limit` versions of `path` (all when `None`), newest
+    /// first, as (commit number, stored form).
+    pub(crate) async fn versions(
+        &self,
+        path: &str,
+        limit: Option<usize>,
+    ) -> Result<Vec<(u64, Stored)>> {
+        let mut out = Vec::new();
+        let mut iter = self
+            .reader
+            .scan_prefix_with_options(version_prefix(path), .., &scan_options(SHORT_READ_AHEAD))
+            .await?;
+        while limit.is_none_or(|l| out.len() < l) {
+            let Some(kv) = iter.next().await? else {
+                break;
+            };
+            let (stored_path, number) = parse_version_key(&kv.key)?;
+            if stored_path != path {
+                return Err(Error::Corrupt(format!(
+                    "history of {path} holds {stored_path}"
+                )));
+            }
+            out.push((number, decode_version(&kv.value, number)?));
+        }
+        Ok(out)
+    }
+
+    /// The newest version of `path` from commit `number` or before.
+    pub(crate) async fn version_at(
+        &self,
+        path: &str,
+        number: u64,
+    ) -> Result<Option<(u64, Stored)>> {
+        let mut iter = self
+            .reader
+            .scan_prefix_with_options(
+                version_prefix(path),
+                inverted(number)..,
+                &scan_options(SHORT_READ_AHEAD),
+            )
+            .await?;
+        let Some(kv) = iter.next().await? else {
+            return Ok(None);
+        };
+        let (_, found) = parse_version_key(&kv.key)?;
+        Ok(Some((found, decode_version(&kv.value, found)?)))
+    }
+
+    /// The number of the oldest commit after `number` that changed `path`.
+    pub(crate) async fn first_version_after(&self, path: &str, number: u64) -> Result<Option<u64>> {
         let options = ScanOptions {
             order: IterationOrder::Descending,
             ..ScanOptions::default()
         };
         let mut iter = self
             .reader
-            .scan_prefix_with_options(COMMIT_PREFIX, .., &options)
+            .scan_prefix_with_options(version_prefix(path), ..inverted(number), &options)
             .await?;
+        match iter.next().await? {
+            None => Ok(None),
+            Some(kv) => Ok(Some(parse_version_key(&kv.key)?.1)),
+        }
+    }
+
+    /// True if some commit stored a path inside the folder `path`.
+    pub(crate) async fn has_paths_under(&self, path: &str) -> Result<bool> {
+        let prefix = format!("{VERSION_PREFIX}{path}/");
+        let mut iter = self.reader.scan_prefix(prefix, ..).await?;
+        Ok(iter.next().await?.is_some())
+    }
+
+    /// Every path as it was at commit `number`, sorted by path, without
+    /// deleted ones.
+    ///
+    /// One pass over the `version/` keys, which hold no file contents.
+    /// Within one path they come newest first: entries newer than `number`
+    /// are skipped with a seek, and after the wanted entry a second seek
+    /// jumps past the rest of that path's history.
+    pub(crate) async fn state_at(&self, number: u64) -> Result<Vec<(String, Stored)>> {
         let mut out = Vec::new();
-        while let Some(kv) = iter.next().await? {
-            if limit.is_some_and(|l| out.len() >= l) {
-                break;
+        let mut iter = self
+            .reader
+            .scan_prefix_with_options(VERSION_PREFIX, .., &scan_options(HISTORY_READ_AHEAD))
+            .await?;
+        let mut next = iter.next().await?;
+        while let Some(kv) = next.take() {
+            let (path, found) = parse_version_key(&kv.key)?;
+            let path = path.to_string();
+            let (found, value) = if found <= number {
+                (found, kv.value)
+            } else {
+                // Newer than wanted: jump to this path's entry of commit
+                // `number` or the first one before it.
+                iter.seek(version_key(&path, number)).await?;
+                match iter.next().await? {
+                    None => break,
+                    Some(kv) => {
+                        let (other, older) = parse_version_key(&kv.key)?;
+                        if other != path {
+                            // The path did not exist yet at `number`.
+                            next = Some(kv);
+                            continue;
+                        }
+                        (older, kv.value)
+                    }
+                }
+            };
+            let stored = decode_version(&value, found)?;
+            if stored != Stored::Deleted {
+                out.push((path.clone(), stored));
             }
-            let record: CommitRecord = serde_json::from_slice(&kv.value)
-                .map_err(|e| Error::Corrupt(format!("commit record: {e}")))?;
-            out.push(record);
+            iter.seek(version_group_end(&path)).await?;
+            next = iter.next().await?;
         }
         Ok(out)
     }
 
-    /// Closes the reader.
+    /// A small file's bytes, checked against their SHA-256.
+    pub(crate) async fn blob(&self, sha256: &str) -> Result<Bytes> {
+        let bytes = self
+            .reader
+            .get(blob_key(sha256))
+            .await?
+            .ok_or_else(|| Error::Corrupt(format!("file content {sha256} is missing")))?;
+        if sha256_hex(&bytes) != sha256 {
+            return Err(Error::Corrupt(format!(
+                "file content {sha256} does not match its hash"
+            )));
+        }
+        Ok(bytes)
+    }
+
+    /// A big file's chunk list, checked against the file size.
+    pub(crate) async fn chunklist(&self, path: &str, sha256: &str, size: u64) -> Result<ChunkList> {
+        let value = self
+            .reader
+            .get(chunklist_key(sha256))
+            .await?
+            .ok_or_else(|| Error::Corrupt(format!("chunk list of {path} is missing")))?;
+        let list: ChunkList = serde_json::from_slice(&value)
+            .map_err(|e| Error::Corrupt(format!("chunk list of {path}: {e}")))?;
+        list.check(path, size)?;
+        Ok(list)
+    }
+
+    /// Closes the reader (and removes its checkpoint, if it has one).
     pub(crate) async fn close(self) -> Result<()> {
         self.reader.close().await?;
         Ok(())
-    }
-}
-
-fn decode_head(value: Option<slatedb::bytes::Bytes>) -> Result<Head> {
-    match value {
-        None => Ok(Head::default()),
-        Some(bytes) => {
-            serde_json::from_slice::<Head>(&bytes).map_err(|e| Error::Corrupt(format!("head: {e}")))
-        }
     }
 }
 
@@ -370,7 +562,7 @@ pub(crate) async fn current_epoch(location: &StoreLocation) -> Result<Option<u64
 
 /// Lists commits of a store, newest first. `limit` caps how many.
 pub async fn log(location: &StoreLocation, limit: Option<usize>) -> Result<Vec<CommitRecord>> {
-    let reader = Reader::open(location).await?;
+    let reader = Reader::open_protected(location).await?;
     let commits = reader.commits(limit).await;
     reader.close().await?;
     commits
@@ -416,10 +608,11 @@ pub async fn clone_store(
     if current_epoch(dst).await?.is_some() {
         return Err(Error::StoreExists(dst.url().to_string()));
     }
+    // Refuses a missing source or one in another storage format before
+    // anything is created (`meta` never changes, so the checkpoint has
+    // the same format).
+    Reader::open(src).await?.close().await?;
     let src_admin = Admin::builder(src.db_path(), src.root().clone()).build();
-    if src_admin.read_manifest(None).await?.is_none() {
-        return Err(Error::StoreNotFound(src.url().to_string()));
-    }
     let found = src_admin
         .list_checkpoints(Some(checkpoint))
         .await?
@@ -434,13 +627,13 @@ pub async fn clone_store(
         .await?;
 
     let reader = Reader::open(dst).await?;
-    let head = reader.head().await;
+    let head = reader.head_and_number().await;
     reader.close().await?;
     Ok(CloneReport {
         source: src.url().to_string(),
         destination: dst.url().to_string(),
         checkpoint: checkpoint.to_string(),
-        commit: head?.commit,
+        commit: head?.1,
     })
 }
 

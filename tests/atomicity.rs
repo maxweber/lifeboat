@@ -184,7 +184,12 @@ fn crash_at_random_moments_is_all_or_nothing() {
 
 /// The history key of `path` in commit `number`, as lifeboat writes it.
 fn version_key(path: &str, number: u64) -> Vec<u8> {
-    format!("version/{path}\0{number:020}").into_bytes()
+    format!("version/{path}\0{:020}", u64::MAX - number).into_bytes()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(bytes))
 }
 
 /// All keys of lifeboat's store "agent" that start with `prefix`.
@@ -202,9 +207,10 @@ async fn stored_keys(store: &Arc<dyn ObjectStore>, prefix: &str) -> Vec<Vec<u8>>
     keys
 }
 
-/// A lifeboat commit's history entries (including the tombstone of a
-/// deleted file), latest entries, commit record and `head` are all in one
-/// WAL file, so they become visible together or not at all.
+/// Everything a lifeboat commit writes (new file contents, the commit
+/// object, its number in the index, the history entries including the one
+/// of a deleted file, and `head`) is in one WAL file, so it becomes visible
+/// together or not at all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_commit_and_its_history_share_one_wal_file() {
     let tmp = tempfile::tempdir().unwrap();
@@ -241,19 +247,24 @@ async fn a_commit_and_its_history_share_one_wal_file() {
         version_key("a.txt", 2),
         version_key("b.txt", 2),
         version_key("c.txt", 2),
-        b"file/a.txt".to_vec(),
-        b"file/b.txt".to_vec(),
-        b"file/c.txt".to_vec(),
-        b"commit/00000000000000000002".to_vec(),
+        format!("blob/{}", sha256_hex(b"a2")).into_bytes(),
+        format!("blob/{}", sha256_hex(b"b")).into_bytes(),
+        format!("number/{:020}", u64::MAX - 2).into_bytes(),
         b"head".to_vec(),
     ] {
         assert!(keys.contains(&key), "{}", String::from_utf8_lossy(&key));
     }
+    let commits = keys.iter().filter(|k| k.starts_with(b"commit/")).count();
+    assert_eq!(commits, 1, "the commit object is in the same file");
+    // Nothing is overwritten except `head`: no key of commit one is
+    // written again.
+    assert!(!keys.contains(&version_key("a.txt", 1)));
+    assert!(!keys.contains(&format!("blob/{}", sha256_hex(b"c")).into_bytes()));
 }
 
 /// A crash after the chunks are uploaded but before the commit's batch is
-/// written leaves neither history entries nor a new `head`; the retry
-/// writes both.
+/// written leaves neither history entries nor a commit object nor a new
+/// `head`; the retry writes them all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn crash_between_upload_and_batch_leaves_no_history() {
     let tmp = tempfile::tempdir().unwrap();
@@ -283,6 +294,8 @@ async fn crash_between_upload_and_batch_leaves_no_history() {
         vec![version_key("a.txt", 1)]
     );
     assert_eq!(stored_keys(&store, "commit/").await.len(), 1);
+    assert_eq!(stored_keys(&store, "number/").await.len(), 1);
+    assert_eq!(stored_keys(&store, "chunklist/").await.len(), 0);
     assert_eq!(lifeboat::log(&location, None).await.unwrap()[0].number, 1);
     assert!(file_log(&location, "b.txt", None)
         .await
@@ -304,10 +317,11 @@ async fn crash_between_upload_and_batch_leaves_no_history() {
     assert_eq!(
         stored_keys(&store, "version/").await,
         vec![
-            version_key("a.txt", 1),
             version_key("a.txt", 2),
+            version_key("a.txt", 1),
             version_key("b.txt", 2),
             version_key("video.mp4", 2),
         ]
     );
+    assert_eq!(stored_keys(&store, "number/").await.len(), 2);
 }
