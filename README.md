@@ -9,6 +9,10 @@ It is a small Rust library and one command-line tool, `lifeboat`. It is
 built directly on [SlateDB](https://slatedb.io) 0.18.1, a database that
 stores everything in object storage.
 
+New here? [How lifeboat stores a folder](docs/how-lifeboat-stores-a-folder.md)
+walks through three commits of an example agent and shows every key and
+value lifeboat writes.
+
 - [Why](#why)
 - [Quick start](#quick-start)
 - [The disk-failure walkthrough](#the-disk-failure-walkthrough)
