@@ -490,13 +490,20 @@ async fn store_ahead_of_local_cache() {
     let (mut folder, _) = Folder::init(&work, &url).await.unwrap();
     folder.commit("one", &[]).await.unwrap();
 
-    // Commit two lands, but (as if the process died) the cache keeps the
-    // state from before it.
-    let before = std::fs::read(&state_path).unwrap();
+    // Commit two lands, but (as if the process died right after the
+    // write) the cache and config keep the state from before it, with
+    // commit two's token noted as pending.
+    let config_path = work.join(".lifeboat/config.json");
+    let state_before = std::fs::read(&state_path).unwrap();
+    let mut config_before = read_json(&config_path);
     write(&work, "b.txt", "b");
     folder.commit("two", &[]).await.unwrap();
     drop(folder);
-    std::fs::write(&state_path, &before).unwrap();
+    let config_after = read_json(&config_path);
+    config_before["writer_epoch"] = config_after["writer_epoch"].clone();
+    config_before["pending_token"] = config_after["last_token"].clone();
+    std::fs::write(&state_path, &state_before).unwrap();
+    std::fs::write(&config_path, config_before.to_string()).unwrap();
 
     let mut folder = Folder::open(&work).await.unwrap();
     assert_eq!(folder.head(), 1);

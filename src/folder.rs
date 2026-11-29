@@ -142,34 +142,65 @@ impl Folder {
         location: StoreLocation,
     ) -> Result<(Self, InitReport)> {
         let root = std::path::absolute(root.as_ref()).at(root.as_ref())?;
-        std::fs::create_dir_all(&root).at(&root)?;
-        let lock = FolderLock::acquire(&root).await?;
-
-        if let Ok(config) = local::read_config(&root) {
-            if config.store != location.url() {
-                return Err(Error::AlreadyConnected {
-                    folder: root,
-                    store: config.store,
-                });
-            }
-            let folder = Self::load(root, location, config, lock).await?;
-            let report = folder.init_report(false);
-            return Ok((folder, report));
+        if local::read_config(&root).is_ok() {
+            return Self::reinit(root, location).await;
         }
-
-        let writer_id = local::new_writer_id();
-        let (writer_epoch, head, created) = match current_epoch(&location).await? {
-            None => (create_store(&location, &writer_id).await?, 0, true),
+        // Look at the store before touching the folder, so a refused init
+        // leaves nothing behind.
+        let existing = match current_epoch(&location).await? {
+            None => None,
             Some(epoch) => {
-                let stored = stored_state(&location, false).await?;
+                let (stored, head) = stored_state(&location, false).await?;
                 if !stored.entries.is_empty() {
                     return Err(Error::StoreNotEmpty {
                         store: location.url().to_string(),
                         files: stored.entries.len(),
                     });
                 }
-                (epoch, stored.head, false)
+                Some((epoch, stored.head, head.token))
             }
+        };
+        std::fs::create_dir_all(&root).at(&root)?;
+        let lock = FolderLock::acquire(&root).await?;
+        if local::read_config(&root).is_ok() {
+            // Another `init` finished while we were looking at the store.
+            drop(lock);
+            return Self::reinit(root, location).await;
+        }
+        let result = Self::connect(&root, &location, existing).await;
+        match result {
+            Ok((config, state, created)) => {
+                let folder = Self {
+                    root,
+                    location,
+                    config,
+                    state,
+                    _lock: lock,
+                };
+                let report = folder.init_report(created);
+                Ok((folder, report))
+            }
+            Err(e) => {
+                drop(lock);
+                local::remove_bare_state_dir(&root);
+                Err(e)
+            }
+        }
+    }
+
+    /// Creates the store if needed and writes the folder's config and state.
+    async fn connect(
+        root: &Path,
+        location: &StoreLocation,
+        existing: Option<(u64, u64, Option<String>)>,
+    ) -> Result<(Config, LocalState, bool)> {
+        let writer_id = local::new_writer_id();
+        let (writer_epoch, head, last_token, created) = match existing {
+            None => {
+                let (epoch, token) = create_store(location, &writer_id).await?;
+                (epoch, 0, Some(token), true)
+            }
+            Some((epoch, head, token)) => (epoch, head, token, false),
         };
         let state = LocalState {
             head,
@@ -180,18 +211,28 @@ impl Folder {
             writer_id,
             writer_epoch,
             claiming_epoch: None,
+            last_token,
+            pending_token: None,
         };
         // The config goes last: it is what makes the folder "connected".
-        local::write_state(&root, &state)?;
-        local::write_config(&root, &config)?;
-        let folder = Self {
-            root,
-            location,
-            config,
-            state,
-            _lock: lock,
-        };
-        let report = folder.init_report(created);
+        local::write_state(root, &state)?;
+        local::write_config(root, &config)?;
+        Ok((config, state, created))
+    }
+
+    /// `init` in a folder that is already connected: changes nothing if it
+    /// is the same store, refuses another one.
+    async fn reinit(root: PathBuf, location: StoreLocation) -> Result<(Self, InitReport)> {
+        let lock = FolderLock::acquire(&root).await?;
+        let config = local::read_config(&root)?;
+        if config.store != location.url() {
+            return Err(Error::AlreadyConnected {
+                folder: root,
+                store: config.store,
+            });
+        }
+        let folder = Self::load(root, location, config, lock).await?;
+        let report = folder.init_report(false);
         Ok((folder, report))
     }
 
@@ -225,7 +266,7 @@ impl Folder {
             None => {
                 // The cache is gone or damaged: rebuild it from the store.
                 // The writer epoch and id stay as they are in config.json.
-                let state = stored_state(&location, true).await?;
+                let (state, _) = stored_state(&location, true).await?;
                 local::write_state(&root, &state)?;
                 state
             }
@@ -305,16 +346,26 @@ impl Folder {
         // without touching the store at all.
         let changes = self.find_changes(only.clone()).await?;
         if changes.is_empty() {
+            if only.is_empty() && self.state.rebuilt {
+                // A full scan found every stored file here: the rebuilt
+                // cache can be trusted again.
+                self.state.rebuilt = false;
+                local::write_state(&self.root, &self.state)?;
+            }
             return Ok(CommitReport {
                 skipped: changes.skipped,
                 ..CommitReport::default()
             });
         }
-        self.check_deletions(&changes, options.force)?;
 
         // Step 2: open the store for writing (fails if another machine
-        // took over).
+        // took over). This comes before the deletion check, so a fenced
+        // folder always learns that first.
         let writer = self.open_writer().await?;
+        if let Err(e) = self.check_deletions(&changes, options.force) {
+            let _ = writer.close().await;
+            return Err(e);
+        }
         let result = self.commit_using(&writer, options, only, changes).await;
         // Once the commit is durable, a failing close changes nothing: the
         // commit is in the write-ahead log and the next open replays it.
@@ -337,23 +388,27 @@ impl Folder {
         mut changes: Changes,
     ) -> Result<CommitReport> {
         let head = writer.head().await?;
+        if !self.newest_commit_is_mine(&head) {
+            return Err(Error::StaleFolder {
+                store: head.commit,
+                folder: self.state.head,
+            });
+        }
+        let full_scan = only.is_empty();
         if head.commit != self.state.head {
-            if head.writer.as_deref() != Some(self.config.writer_id.as_str()) {
-                return Err(Error::StaleFolder {
-                    store: head.commit,
-                    folder: self.state.head,
-                });
-            }
-            // The newest commit is this folder's own: it reached the store,
-            // but the process stopped before it updated the local cache.
-            // When this folder made it, it had seen every earlier commit, so
-            // the folder is up to date; only the cache is behind.
-            let rebuilt = stored_state(&self.location, false).await?;
+            // The newest commit is exactly the one this folder was writing
+            // when its process stopped: it reached the store, but the local
+            // cache was not updated. The folder is up to date; only the
+            // cache is behind.
+            let (rebuilt, _) = stored_state(&self.location, false).await?;
             self.state.head = rebuilt.head;
             self.state.entries = rebuilt.entries;
+            local::write_state(&self.root, &self.state)?;
+            self.config.last_token = head.token.clone();
+            self.config.pending_token = None;
+            local::write_config(&self.root, &self.config)?;
             changes = self.find_changes(only).await?;
             if changes.is_empty() {
-                local::write_state(&self.root, &self.state)?;
                 return Ok(CommitReport {
                     skipped: changes.skipped,
                     ..CommitReport::default()
@@ -397,11 +452,17 @@ impl Folder {
             batch.delete(file_key(path));
         }
         batch.put(commit_key(number), to_json(&record));
+        let token = local::random_hex();
         let new_head = Head {
             commit: number,
             writer: Some(self.config.writer_id.clone()),
+            token: Some(token.clone()),
         };
         batch.put(HEAD_KEY, to_json(&new_head));
+        // Note the token durably before writing, so after a crash the next
+        // command can recognise this exact commit in the store.
+        self.config.pending_token = Some(token.clone());
+        local::write_config(&self.root, &self.config)?;
         writer.write_durably(batch).await?;
 
         // Step 5: update the local cache.
@@ -433,8 +494,17 @@ impl Folder {
             self.state.entries.remove(path);
         }
         self.state.head = number;
-        self.state.rebuilt = false;
+        if full_scan && (options.force || changes.deleted.is_empty()) {
+            // A full commit that deleted nothing, or was forced: the cache
+            // matches the folder again.
+            self.state.rebuilt = false;
+        }
+        // State first, then config: if we stop in between, the pending
+        // token still identifies this commit.
         local::write_state(&self.root, &self.state)?;
+        self.config.last_token = Some(token);
+        self.config.pending_token = None;
+        local::write_config(&self.root, &self.config)?;
         report.commit = Some(record);
         Ok(report)
     }
@@ -492,9 +562,10 @@ impl Folder {
     /// other machine has written anything:
     /// - an earlier run of this folder claimed the epoch but died before it
     ///   could record it (`claiming_epoch` in config.json says so);
-    /// - the newest commit in the store was made by this folder (its writer
-    ///   id is in `head`): whoever opened the store since then did not
-    ///   commit, so taking over loses nothing.
+    /// - the store's newest commit is exactly the one this folder last
+    ///   made or saw (same commit token, see [`Self::newest_commit_is_mine`]):
+    ///   whoever opened the store since then did not commit, so taking
+    ///   over loses nothing.
     async fn open_writer(&mut self) -> Result<Writer> {
         let mut expected = self.config.writer_epoch;
         if let Some(pending) = self.config.claiming_epoch {
@@ -504,7 +575,7 @@ impl Folder {
         }
         match self.claim(expected).await {
             Err(Error::Fenced) => {
-                if !self.newest_commit_is_ours().await? {
+                if !self.newest_commit_is_mine(&self.read_head().await?) {
                     return Err(Error::Fenced);
                 }
                 let current = current_epoch(&self.location)
@@ -542,16 +613,25 @@ impl Folder {
         }
     }
 
-    /// Was the newest commit in the store made by this folder?
-    async fn newest_commit_is_ours(&self) -> Result<bool> {
+    /// Is the store's newest commit exactly the one this folder knows as
+    /// its latest? That is the case when its token is the token this folder
+    /// last committed or saw at the same commit number, or the token of
+    /// the commit this folder was writing when it stopped. A copied or
+    /// rolled-back folder fails this test as soon as any copy has
+    /// committed, because every commit gets a new random token.
+    fn newest_commit_is_mine(&self, head: &Head) -> bool {
+        let pending =
+            self.config.pending_token.is_some() && head.token == self.config.pending_token;
+        let last = head.token == self.config.last_token && head.commit == self.state.head;
+        pending || last
+    }
+
+    /// Reads the store's `head` without opening it for writing.
+    async fn read_head(&self) -> Result<Head> {
         let reader = Reader::open(&self.location).await?;
         let head = reader.head().await;
         reader.close().await?;
-        let head = head?;
-        Ok(
-            head.writer.as_deref() == Some(self.config.writer_id.as_str())
-                && head.commit >= self.state.head,
-        )
+        head
     }
 
     /// Runs the (blocking) folder scan on a worker thread, and remembers
@@ -583,30 +663,36 @@ impl Folder {
     }
 }
 
-/// Creates a new, empty store and returns its writer epoch.
-async fn create_store(location: &StoreLocation, writer_id: &str) -> Result<u64> {
+/// Creates a new, empty store and returns its writer epoch and the token
+/// of its (empty) first head.
+async fn create_store(location: &StoreLocation, writer_id: &str) -> Result<(u64, String)> {
     let writer = Writer::open(location, None).await?;
+    let token = local::random_hex();
     let mut batch = WriteBatch::new();
     batch.put(META_KEY, to_json(&Meta::current()));
     let head = Head {
         commit: 0,
         writer: Some(writer_id.to_string()),
+        token: Some(token.clone()),
     };
     batch.put(HEAD_KEY, to_json(&head));
     let written = writer.write_durably(batch).await;
     let epoch = writer.epoch();
     writer.close().await?;
     written?;
-    Ok(epoch)
+    Ok((epoch, token))
 }
 
 /// Reads the store's file entries and head into a fresh local cache.
 /// Every file will be re-read once on the next scan, because we cannot know
 /// what is on this disk.
-pub(crate) async fn stored_state(location: &StoreLocation, rebuilt: bool) -> Result<LocalState> {
+pub(crate) async fn stored_state(
+    location: &StoreLocation,
+    rebuilt: bool,
+) -> Result<(LocalState, Head)> {
     let reader = Reader::open(location).await?;
     let result = async {
-        let head = reader.head().await?.commit;
+        let head = reader.head().await?;
         let mut entries = std::collections::BTreeMap::new();
         let mut iter = reader.files().await?;
         while let Some(kv) = iter.next().await? {
@@ -619,11 +705,12 @@ pub(crate) async fn stored_state(location: &StoreLocation, rebuilt: bool) -> Res
             };
             entries.insert(known.entry.path.clone(), known);
         }
-        Ok(LocalState {
-            head,
+        let state = LocalState {
+            head: head.commit,
             rebuilt,
             entries,
-        })
+        };
+        Ok((state, head))
     }
     .await;
     reader.close().await?;

@@ -17,7 +17,7 @@ use tokio::io::AsyncWriteExt;
 
 use crate::chunks::{self, PARALLEL_TRANSFERS};
 use crate::error::{Error, IoContext, Result};
-use crate::format::{decode_entry, sha256_hex, Content, FileEntry, CHUNK_SIZE};
+use crate::format::{decode_entry, sha256_hex, Content, FileEntry, Head, CHUNK_SIZE};
 use crate::local::{self, now_ns, ns_to_system_time, Config, Known, LocalState, STATE_DIR};
 use crate::location::StoreLocation;
 use crate::store::{current_epoch, Reader};
@@ -96,7 +96,9 @@ async fn restore_into(location: &StoreLocation, root: &Path) -> Result<RestoreRe
     let reader = Reader::open(location).await?;
     let scanned = write_small_files(&reader, root).await;
     reader.close().await?;
-    let (head, mut entries, big_files, symlinks) = scanned?;
+    let (stored_head, mut entries, big_files, symlinks) = scanned?;
+    let head = stored_head.commit;
+    let head_token = stored_head.token;
 
     let chunks_downloaded = write_big_files(location, root, &big_files).await?;
     // Links last: then no file write can ever go through a restored link.
@@ -142,17 +144,24 @@ async fn restore_into(location: &StoreLocation, root: &Path) -> Result<RestoreRe
             writer_id: local::new_writer_id(),
             writer_epoch,
             claiming_epoch: None,
+            last_token: head_token,
+            pending_token: None,
         },
     )?;
     Ok(report)
 }
 
-type Scanned = (u64, BTreeMap<String, Known>, Vec<FileEntry>, Vec<FileEntry>);
+type Scanned = (
+    Head,
+    BTreeMap<String, Known>,
+    Vec<FileEntry>,
+    Vec<FileEntry>,
+);
 
 /// Reads all file entries. Writes the inline (small) files right away and
 /// returns the big files and symlinks for later.
 async fn write_small_files(reader: &Reader, root: &Path) -> Result<Scanned> {
-    let head = reader.head().await?.commit;
+    let head = reader.head().await?;
     let mut entries = BTreeMap::new();
     let mut big_files = Vec::new();
     let mut symlinks = Vec::new();

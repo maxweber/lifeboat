@@ -4,7 +4,7 @@
 //! | key                    | value                                         |
 //! |------------------------|-----------------------------------------------|
 //! | `meta`                 | JSON: format version, chunk size, inline limit |
-//! | `head`                 | JSON: latest commit number and its writer id   |
+//! | `head`                 | JSON: latest commit number, writer id, token   |
 //! | `commit/<20 digits>`   | JSON: one [`CommitRecord`]                     |
 //! | `file/<path>`          | one [`FileEntry`], see [`encode_entry`]        |
 
@@ -147,6 +147,12 @@ pub(crate) struct Head {
     /// Writer id of the folder that made the latest commit (or created the store).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub writer: Option<String>,
+    /// A random token, new for every commit. A folder recognises its own
+    /// newest commit by this token, not by its writer id: copies of a
+    /// folder (a forked VM, a disk snapshot) share the writer id, but never
+    /// a commit token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
 }
 
 /// The `meta` value, written once when the store is created.

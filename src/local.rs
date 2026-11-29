@@ -55,6 +55,15 @@ pub(crate) struct Config {
     /// command sees this and knows the claim was its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claiming_epoch: Option<u64>,
+    /// The random token of the store's newest commit as this folder last
+    /// knew it (written by this folder, or seen at `restore`/`init`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_token: Option<String>,
+    /// Set just before a commit is written: that commit's token. If the
+    /// process dies before the commit returns, the next command can tell
+    /// whether the store's newest commit is exactly that one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_token: Option<String>,
 }
 
 /// `.lifeboat/state.json`
@@ -209,6 +218,16 @@ pub(crate) fn new_writer_id() -> String {
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
         .take(32)
         .collect::<String>();
+    let host = if host.is_empty() {
+        "folder".to_string()
+    } else {
+        host
+    };
+    format!("{host}-{}", random_hex())
+}
+
+/// 16 random hex characters (64 bits from the kernel's random source).
+pub(crate) fn random_hex() -> String {
     let mut random = [0u8; 8];
     let filled =
         File::open("/dev/urandom").and_then(|mut f| std::io::Read::read_exact(&mut f, &mut random));
@@ -217,12 +236,20 @@ pub(crate) fn new_writer_id() -> String {
         let mix = now_ns() as u64 ^ (u64::from(std::process::id()) << 32);
         random = mix.to_le_bytes();
     }
-    let host = if host.is_empty() {
-        "folder".to_string()
-    } else {
-        host
-    };
-    format!("{host}-{}", hex::encode(random))
+    hex::encode(random)
+}
+
+/// Removes `.lifeboat/` again if it holds nothing but the lock file (used
+/// when `init` fails, so it leaves nothing behind).
+pub(crate) fn remove_bare_state_dir(root: &Path) {
+    let dir = state_dir(root);
+    let only_lock = std::fs::read_dir(&dir)
+        .map(|items| items.flatten().all(|e| e.file_name() == LOCK_FILE))
+        .unwrap_or(false);
+    if only_lock {
+        let _ = std::fs::remove_file(dir.join(LOCK_FILE));
+        let _ = std::fs::remove_dir(&dir);
+    }
 }
 
 /// Finds the working folder that contains `start`: the nearest folder,
