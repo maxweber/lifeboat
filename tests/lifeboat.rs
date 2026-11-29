@@ -530,3 +530,58 @@ async fn store_ahead_of_local_cache() {
         "got {err:?}"
     );
 }
+
+/// Committing only `a/b` after the file `a` became a folder also removes
+/// the old `a`, so the store never holds both and restore keeps working.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_replaced_by_folder_in_partial_commit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let url = "memory://replaced/agent";
+    let work = tmp.path().join("work");
+    write(&work, "a", "a file");
+    write(&work, "dir/x.txt", "x");
+    write(&work, "other.txt", "other");
+    let (mut folder, _) = Folder::init(&work, url).await.unwrap();
+    folder.commit("one", &[]).await.unwrap();
+
+    std::fs::remove_file(work.join("a")).unwrap();
+    write(&work, "a/b", "now a folder");
+    std::fs::remove_dir_all(work.join("dir")).unwrap();
+    write(&work, "dir", "now a file");
+    std::fs::remove_file(work.join("other.txt")).unwrap();
+
+    let two = folder
+        .commit("two", &["a/b".into(), "dir".into()])
+        .await
+        .unwrap();
+    let record = two.commit.unwrap();
+    assert_eq!(record.added, vec!["a/b", "dir"]);
+    assert_eq!(record.deleted, vec!["a", "dir/x.txt"]);
+    assert_eq!(folder.status().await.unwrap().deleted, vec!["other.txt"]);
+
+    let restored = tmp.path().join("restored");
+    restore(url, &restored).await.unwrap();
+    let names: Vec<String> = snapshot(&restored).into_keys().collect();
+    assert_eq!(names, vec!["a/b", "dir", "other.txt"]);
+}
+
+/// "Nothing to commit" does not even open the store, so it also works
+/// (and reports nothing) for a folder that was fenced out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_to_commit_does_not_open_the_store() {
+    let tmp = tempfile::tempdir().unwrap();
+    let url = "memory://quiet/agent";
+    let work = tmp.path().join("work");
+    write(&work, "a.txt", "a");
+    let (mut folder, _) = Folder::init(&work, url).await.unwrap();
+    folder.commit("one", &[]).await.unwrap();
+    let epoch = || -> serde_json::Value {
+        let state: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(work.join(".lifeboat/state.json")).unwrap())
+                .unwrap();
+        state["writer_epoch"].clone()
+    };
+    let before = epoch();
+    assert!(!folder.commit("again", &[]).await.unwrap().committed);
+    assert_eq!(epoch(), before, "no writer was opened");
+}

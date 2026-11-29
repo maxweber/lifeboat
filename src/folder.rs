@@ -196,8 +196,7 @@ impl Folder {
     /// Compares the folder with the latest commit. Works offline: it only
     /// uses the local cache in `.lifeboat/`.
     pub async fn status(&mut self) -> Result<Status> {
-        let mut changes = self.find_changes(Vec::new()).await?;
-        self.remember_refreshed(&mut changes)?;
+        let changes = self.find_changes(Vec::new()).await?;
         Ok(Status {
             store: self.location.url().to_string(),
             commit: self.state.head,
@@ -224,12 +223,20 @@ impl Folder {
     /// so nothing runs (and nothing costs money) between commits.
     pub async fn commit_with(&mut self, options: CommitOptions) -> Result<CommitReport> {
         let only = scan::normalize_paths(&self.root, &options.paths)?;
+
+        // Step 1: find the changes. With nothing to commit we stop here,
+        // without touching the store at all.
+        let changes = self.find_changes(only.clone()).await?;
+        if changes.is_empty() {
+            return Ok(CommitReport::default());
+        }
+
         // Whether every commit since our recorded epoch was made by this
         // folder. Read it before opening, which makes the new epoch ours.
         let only_we_wrote = self.state.epoch_is_ours;
         let writer = self.open_writer().await?;
         let result = self
-            .commit_using(&writer, options, only, only_we_wrote)
+            .commit_using(&writer, options, only, changes, only_we_wrote)
             .await;
         // Once the commit is durable, a failing close changes nothing: the
         // commit is in the write-ahead log and the next open replays it.
@@ -249,6 +256,7 @@ impl Folder {
         writer: &Writer,
         options: CommitOptions,
         only: Vec<String>,
+        mut changes: Changes,
         only_we_wrote: bool,
     ) -> Result<CommitReport> {
         let head = writer.head().await?;
@@ -266,11 +274,8 @@ impl Folder {
             let rebuilt = state_from_store(&self.location).await?;
             self.state.head = rebuilt.head;
             self.state.entries = rebuilt.entries;
+            changes = self.find_changes(only).await?;
         }
-
-        // Step 1: find the changes.
-        let mut changes = self.find_changes(only).await?;
-        self.remember_refreshed(&mut changes)?;
         if changes.is_empty() {
             return Ok(CommitReport::default());
         }
@@ -373,7 +378,8 @@ impl Folder {
         Ok(writer)
     }
 
-    /// Runs the (blocking) folder scan on a worker thread.
+    /// Runs the (blocking) folder scan on a worker thread, and remembers
+    /// re-checked files in the local cache so the next scan is fast.
     async fn find_changes(&mut self, only: Vec<String>) -> Result<Changes> {
         let root = self.root.clone();
         let known = std::mem::take(&mut self.state.entries);
@@ -384,10 +390,12 @@ impl Folder {
         .await
         .expect("folder scan panicked");
         self.state.entries = known;
-        result
+        let mut changes = result?;
+        self.remember_refreshed(&mut changes)?;
+        Ok(changes)
     }
 
-    /// Stores re-checked entries in the local cache, so the next scan is fast.
+    /// Stores re-checked entries in the local cache.
     fn remember_refreshed(&mut self, changes: &mut Changes) -> Result<()> {
         if changes.refreshed.is_empty() {
             return Ok(());

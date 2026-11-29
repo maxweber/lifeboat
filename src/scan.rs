@@ -5,7 +5,7 @@
 //! [`Known::is_racy`]) do we read the file and compute its SHA-256. Files
 //! that are known but no longer on disk (or now ignored) are deletions.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{File, Metadata};
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
@@ -124,12 +124,33 @@ pub(crate) fn find_changes(
         }
     }
 
-    for path in known.keys() {
-        let in_scope = scopes.iter().any(|s| is_within(path, s));
-        if in_scope && !scan.seen.contains(path) {
-            scan.changes.deleted.push(path.clone());
+    let mut deleted: BTreeSet<String> = known
+        .keys()
+        .filter(|path| scopes.iter().any(|s| is_within(path, s)))
+        .filter(|path| !scan.seen.contains(*path))
+        .cloned()
+        .collect();
+    // A new file can take the place of an old one outside `only`: `a`
+    // became the folder `a/` (now holding `a/b`), or the folder `a/` became
+    // the file `a`. The old entries must go too, or the store would hold
+    // both `a` and `a/b` and a restore could not write them.
+    for added in &scan.changes.added {
+        let path = &added.entry.path;
+        for (i, _) in path.match_indices('/') {
+            let parent = &path[..i];
+            if known.contains_key(parent) && !scan.seen.contains(parent) {
+                deleted.insert(parent.to_string());
+            }
+        }
+        let inside = format!("{path}/");
+        for old in known.range(inside.clone()..).map(|(k, _)| k) {
+            if !old.starts_with(&inside) {
+                break;
+            }
+            deleted.insert(old.clone());
         }
     }
+    scan.changes.deleted = deleted.into_iter().collect();
     Ok(scan.changes)
 }
 
