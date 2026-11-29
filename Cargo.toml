@@ -27,7 +27,7 @@ slatedb = { version = "=0.18.1", default-features = false, features = ["aws"] }
 # For SlateDB's "do not retry this error" marker (see src/failfast.rs).
 slatedb-common = "=0.18.1"
 async-trait = "0.1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "io-std"] }
 futures = "0.3"
 sha2 = "0.10"
 hex = "0.4"

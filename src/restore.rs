@@ -11,6 +11,11 @@
 //!   agent folder, which cannot be renamed), restore writes directly into
 //!   it. A marker file `.lifeboat/restoring` says "restore in progress"; a
 //!   retry recognises a half-done restore by it and clears it first.
+//!
+//! [`restore_copy`] restores an older commit instead, as a plain copy
+//! without `.lifeboat/`. It always writes into a hidden folder next to the
+//! target and renames it into place (over the target, if that is an empty
+//! folder).
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
@@ -23,7 +28,10 @@ use tokio::io::AsyncWriteExt;
 
 use crate::chunks::{self, PARALLEL_TRANSFERS};
 use crate::error::{Error, IoContext, Result};
-use crate::format::{decode_entry, sha256_hex, Content, FileEntry, Head, CHUNK_SIZE};
+use crate::format::{
+    decode_entry, decode_version, parse_version_key, sha256_hex, Content, FileEntry, Head, Version,
+    CHUNK_SIZE, FORMAT_VERSION,
+};
 use crate::local::{
     self, now_ns, ns_to_system_time, Config, FolderLock, Known, LocalState, CONFIG_FILE, LOCK_FILE,
     STATE_DIR,
@@ -38,7 +46,7 @@ pub struct RestoreReport {
     pub store: String,
     /// The restored folder.
     pub folder: String,
-    /// The commit that was restored (the latest one).
+    /// The commit that was restored (the latest one, or the one asked for).
     pub commit: u64,
     /// Number of files written (including symlinks).
     pub files: usize,
@@ -58,23 +66,14 @@ pub async fn restore(url: &str, dir: impl AsRef<Path>) -> Result<RestoreReport> 
 
 /// Like [`restore`], with a store location you built yourself.
 pub async fn restore_at(location: StoreLocation, dir: impl AsRef<Path>) -> Result<RestoreReport> {
-    let target = std::path::absolute(dir.as_ref()).at(dir.as_ref())?;
-    let parent = target
-        .parent()
-        .ok_or_else(|| Error::Invalid("cannot restore into the root folder".into()))?
-        .to_path_buf();
-    let name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| Error::Invalid(format!("{}: unusable folder name", target.display())))?
-        .to_string();
+    let (target, parent, name) = split_target(dir.as_ref())?;
     remove_stale_temp_folders(&parent, &name);
     let mut report = match std::fs::symlink_metadata(&target) {
         // Two restores racing for a missing target each write their own
         // hidden folder; the second rename fails because the target then
         // exists and is not empty, so no lock is needed on this path.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            restore_next_to(&location, &target, &parent, &name).await?
+            restore_next_to(&location, &target, &parent, &name, None).await?
         }
         Err(e) => return Err(e).at(&target),
         Ok(meta) if !meta.is_dir() => return Err(Error::TargetNotEmpty(target.clone())),
@@ -102,12 +101,66 @@ pub async fn restore_at(location: StoreLocation, dir: impl AsRef<Path>) -> Resul
     Ok(report)
 }
 
-/// Restores into a hidden folder next to `target` and renames it into place.
+/// Restores the folder as it was at commit `commit` of the store at `url`
+/// into `dir`, which must be an empty folder or not exist yet.
+///
+/// The result is a **plain copy**: it has no `.lifeboat/` folder and is not
+/// connected to the store. (Connected, it would be a rolled-back copy that
+/// may never commit.) If restore fails, `dir` is left as it was.
+pub async fn restore_copy(url: &str, dir: impl AsRef<Path>, commit: u64) -> Result<RestoreReport> {
+    restore_copy_at(StoreLocation::parse(url)?, dir, commit).await
+}
+
+/// Like [`restore_copy`], with a store location you built yourself.
+pub async fn restore_copy_at(
+    location: StoreLocation,
+    dir: impl AsRef<Path>,
+    commit: u64,
+) -> Result<RestoreReport> {
+    let (target, parent, name) = split_target(dir.as_ref())?;
+    remove_stale_temp_folders(&parent, &name);
+    match std::fs::symlink_metadata(&target) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).at(&target),
+        Ok(meta) if !meta.is_dir() => return Err(Error::TargetNotEmpty(target.clone())),
+        Ok(_) => {
+            if std::fs::read_dir(&target).at(&target)?.next().is_some() {
+                return Err(Error::TargetNotEmpty(target.clone()));
+            }
+        }
+    }
+    // The finished hidden folder replaces a missing target, or an empty
+    // one (a rename may replace an empty folder). If anything appeared in
+    // the target meanwhile, the rename fails and nothing is changed.
+    let mut report = restore_next_to(&location, &target, &parent, &name, Some(commit)).await?;
+    report.folder = target.display().to_string();
+    Ok(report)
+}
+
+/// The absolute target folder, its parent and its name.
+fn split_target(dir: &Path) -> Result<(PathBuf, PathBuf, String)> {
+    let target = std::path::absolute(dir).at(dir)?;
+    let parent = target
+        .parent()
+        .ok_or_else(|| Error::Invalid("cannot restore into the root folder".into()))?
+        .to_path_buf();
+    let name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| Error::Invalid(format!("{}: unusable folder name", target.display())))?
+        .to_string();
+    Ok((target, parent, name))
+}
+
+/// Restores into a hidden folder next to `target` and renames it into place:
+/// the latest commit as a connected folder, or (with `commit`) that commit
+/// as a plain copy.
 async fn restore_next_to(
     location: &StoreLocation,
     target: &Path,
     parent: &Path,
     name: &str,
+    commit: Option<u64>,
 ) -> Result<RestoreReport> {
     std::fs::create_dir_all(parent).at(parent)?;
     let temp = parent.join(format!(
@@ -117,7 +170,10 @@ async fn restore_next_to(
         now_ns()
     ));
     std::fs::create_dir(&temp).at(&temp)?;
-    let restored = restore_into(location, &temp).await;
+    let restored = match commit {
+        None => restore_into(location, &temp).await,
+        Some(commit) => restore_copy_into(location, &temp, commit).await,
+    };
     let moved = restored.and_then(|report| {
         std::fs::rename(&temp, target).at(target)?;
         local::sync_dir(parent)?;
@@ -166,6 +222,9 @@ async fn restore_into(location: &StoreLocation, root: &Path) -> Result<RestoreRe
         .ok_or_else(|| Error::StoreNotFound(location.url().to_string()))?;
 
     let reader = Reader::open(location).await?;
+    // Reader::open checked the storage format; an unfinished store (no
+    // `meta` yet) is checked again by the first commit, which writes it.
+    let store_format = (!reader.unfinished()).then_some(FORMAT_VERSION);
     let scanned = write_small_files(&reader, root).await;
     reader.close().await?;
     let (stored_head, mut entries, big_files, symlinks) = scanned?;
@@ -173,13 +232,7 @@ async fn restore_into(location: &StoreLocation, root: &Path) -> Result<RestoreRe
     let head_token = stored_head.token;
 
     let chunks_downloaded = write_big_files(location, root, &big_files).await?;
-    // Links last: then no file write can ever go through a restored link.
-    for entry in &symlinks {
-        if let Content::Symlink { target } = &entry.content {
-            let path = safe_join(root, &entry.path)?;
-            std::os::unix::fs::symlink(target, &path).at(&path)?;
-        }
-    }
+    create_symlinks(root, &symlinks)?;
     // Remember how each restored file looks on this disk now, so the first
     // `status` does not need to read them all again.
     let started_ns = now_ns();
@@ -218,9 +271,140 @@ async fn restore_into(location: &StoreLocation, root: &Path) -> Result<RestoreRe
             claiming_epoch: None,
             last_token: head_token,
             pending_token: None,
+            store_format,
         },
     )?;
     Ok(report)
+}
+
+/// Writes commit `commit` of the store into `root` (a new, empty folder only
+/// we use) as a plain copy: no `.lifeboat/`, no local state.
+async fn restore_copy_into(
+    location: &StoreLocation,
+    root: &Path,
+    commit: u64,
+) -> Result<RestoreReport> {
+    let reader = Reader::open(location).await?;
+    let scanned = write_small_files_at(&reader, root, commit).await;
+    reader.close().await?;
+    let later = scanned?;
+    let chunks_downloaded = write_big_files(location, root, &later.big_files).await?;
+    create_symlinks(root, &later.symlinks)?;
+    Ok(RestoreReport {
+        store: location.url().to_string(),
+        folder: root.display().to_string(),
+        commit,
+        files: later.files,
+        bytes: later.bytes,
+        chunks_downloaded,
+    })
+}
+
+/// Files that are written after the small ones, and what was found in all.
+#[derive(Default)]
+struct Later {
+    big_files: Vec<FileEntry>,
+    symlinks: Vec<FileEntry>,
+    files: usize,
+    bytes: u64,
+}
+
+/// One streaming pass over the whole history (`version/` keys, sorted by
+/// path, and per path oldest first). For each path the newest version from
+/// commit `commit` or before wins; a deleted path is left out. Small files
+/// are written right away; big files and symlinks are returned for later.
+async fn write_small_files_at(reader: &Reader, root: &Path, commit: u64) -> Result<Later> {
+    let latest = reader.head().await?.commit;
+    if commit == 0 || commit > latest {
+        return Err(Error::CommitNotFound { commit, latest });
+    }
+    let mut later = Later::default();
+    // The path being looked at, and its newest value so far.
+    let mut current: Option<(String, Option<slatedb::bytes::Bytes>)> = None;
+    let mut iter = reader.all_versions().await?;
+    while let Some(kv) = iter.next().await? {
+        let (path, number) = parse_version_key(&kv.key)?;
+        if current.as_ref().is_none_or(|(p, _)| p != path) {
+            if let Some((p, Some(value))) = current.take() {
+                place_version(root, &p, &value, &mut later).await?;
+            }
+            current = Some((path.to_string(), None));
+        }
+        if number <= commit {
+            if let Some((_, newest)) = current.as_mut() {
+                *newest = Some(kv.value);
+            }
+        }
+    }
+    if let Some((p, Some(value))) = current.take() {
+        place_version(root, &p, &value, &mut later).await?;
+    }
+    Ok(later)
+}
+
+/// Writes one history value of `path` (unless it is a delete).
+async fn place_version(root: &Path, path: &str, value: &[u8], later: &mut Later) -> Result<()> {
+    let Version::File(entry, inline) = decode_version(value)? else {
+        return Ok(());
+    };
+    if entry.path != path {
+        return Err(Error::Corrupt(format!(
+            "history of {path} holds {}",
+            entry.path
+        )));
+    }
+    later.files += 1;
+    later.bytes += entry.size;
+    place_entry(
+        root,
+        entry,
+        inline,
+        &mut later.big_files,
+        &mut later.symlinks,
+    )
+    .await
+}
+
+/// Writes a small file right away; remembers a big file or symlink for later.
+async fn place_entry(
+    root: &Path,
+    entry: FileEntry,
+    inline: &[u8],
+    big_files: &mut Vec<FileEntry>,
+    symlinks: &mut Vec<FileEntry>,
+) -> Result<()> {
+    let path = safe_join(root, &entry.path)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).at(parent)?;
+    }
+    match &entry.content {
+        Content::Inline => {
+            if sha256_hex(inline) != entry.sha256 {
+                return Err(Error::Corrupt(format!(
+                    "{} does not match its hash",
+                    entry.path
+                )));
+            }
+            let mut file = create_new(&path, &entry).await?;
+            file.write_all(inline).await.at(&path)?;
+            finish_file(file, &path, &entry).await?;
+        }
+        Content::Chunks { .. } => big_files.push(entry),
+        Content::Symlink { .. } => symlinks.push(entry),
+    }
+    Ok(())
+}
+
+/// Creates the symlinks. Links come last: then no file write can ever go
+/// through a restored link.
+fn create_symlinks(root: &Path, symlinks: &[FileEntry]) -> Result<()> {
+    for entry in symlinks {
+        if let Content::Symlink { target } = &entry.content {
+            let path = safe_join(root, &entry.path)?;
+            std::os::unix::fs::symlink(target, &path).at(&path)?;
+        }
+    }
+    Ok(())
 }
 
 type Scanned = (
@@ -240,25 +424,7 @@ async fn write_small_files(reader: &Reader, root: &Path) -> Result<Scanned> {
     let mut iter = reader.files().await?;
     while let Some(kv) = iter.next().await? {
         let (entry, inline) = decode_entry(&kv.value)?;
-        let path = safe_join(root, &entry.path)?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).at(parent)?;
-        }
-        match &entry.content {
-            Content::Inline => {
-                if sha256_hex(inline) != entry.sha256 {
-                    return Err(Error::Corrupt(format!(
-                        "{} does not match its hash",
-                        entry.path
-                    )));
-                }
-                let mut file = create_new(&path, &entry).await?;
-                file.write_all(inline).await.at(&path)?;
-                finish_file(file, &path, &entry).await?;
-            }
-            Content::Chunks { .. } => big_files.push(entry.clone()),
-            Content::Symlink { .. } => symlinks.push(entry.clone()),
-        }
+        place_entry(root, entry.clone(), inline, &mut big_files, &mut symlinks).await?;
         let known = Known {
             entry,
             verified_ns: 0,
@@ -333,7 +499,7 @@ async fn write_big_files(
 /// A chunk list must fit the file size, and chunks may not be bigger than
 /// lifeboat's chunk size, so a damaged entry cannot make us load a huge
 /// object into memory.
-fn check_chunk_list(entry: &FileEntry, chunk_size: u64, count: usize) -> Result<()> {
+pub(crate) fn check_chunk_list(entry: &FileEntry, chunk_size: u64, count: usize) -> Result<()> {
     let fits = chunk_size > 0
         && chunk_size <= CHUNK_SIZE
         && entry.size.div_ceil(chunk_size) == count as u64;
@@ -348,7 +514,7 @@ fn check_chunk_list(entry: &FileEntry, chunk_size: u64, count: usize) -> Result<
 
 /// The permission bits to restore: the stored ones, or (for entries written
 /// before permissions were stored) 755/644 from the exec bit.
-fn restore_mode(entry: &FileEntry) -> u32 {
+pub(crate) fn restore_mode(entry: &FileEntry) -> u32 {
     match entry.mode {
         0 if entry.exec => 0o755,
         0 => 0o644,
@@ -358,7 +524,7 @@ fn restore_mode(entry: &FileEntry) -> u32 {
 
 /// Creates a new file. Fails if anything (including a symlink) already has
 /// that name, so a write can never go through a link.
-async fn create_new(path: &Path, entry: &FileEntry) -> Result<tokio::fs::File> {
+pub(crate) async fn create_new(path: &Path, entry: &FileEntry) -> Result<tokio::fs::File> {
     tokio::fs::OpenOptions::new()
         .write(true)
         .create_new(true)

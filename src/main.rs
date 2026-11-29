@@ -9,8 +9,8 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use lifeboat::{
-    CheckpointInfo, CloneReport, CommitOptions, CommitRecord, CommitReport, Error, Folder,
-    InitReport, RestoreReport, Status, StoreLocation,
+    CatReport, Change, CheckpointInfo, CloneReport, CommitOptions, CommitRecord, CommitReport,
+    Error, FileLog, Folder, InitReport, RestoreReport, Status, StoreLocation,
 };
 use serde_json::json;
 
@@ -49,7 +49,7 @@ enum Command {
         /// Only commit these files or folders (default: everything).
         paths: Vec<PathBuf>,
     },
-    /// List commits, newest first.
+    /// List commits, newest first; with a path, the commits that changed it.
     Log {
         /// Read this store instead of the current folder's store.
         #[arg(long)]
@@ -57,6 +57,25 @@ enum Command {
         /// Show at most this many commits.
         #[arg(short = 'n', long)]
         limit: Option<usize>,
+        /// Only the commits that changed this file (relative to the current
+        /// directory; with --store, relative to the top of the folder).
+        path: Option<PathBuf>,
+    },
+    /// Print a file as it was at a commit (default: the latest).
+    Cat {
+        /// The file (relative to the current directory; with --store,
+        /// relative to the top of the folder).
+        path: PathBuf,
+        /// The commit to read the file from.
+        #[arg(long)]
+        commit: Option<u64>,
+        /// Write the file here instead of to standard output (replaced
+        /// all at once when complete).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Read this store instead of the current folder's store.
+        #[arg(long)]
+        store: Option<String>,
     },
     /// Rebuild a folder from a store (the folder must be empty or missing).
     Restore {
@@ -64,6 +83,10 @@ enum Command {
         store_url: String,
         /// The folder to restore into.
         dir: PathBuf,
+        /// Restore the folder as it was at this commit, as a plain copy:
+        /// no .lifeboat/ folder, not connected to the store.
+        #[arg(long)]
+        commit: Option<u64>,
     },
     /// Give the store's current state a name, so it can be cloned later.
     Checkpoint {
@@ -88,7 +111,10 @@ enum Output {
     Status(Status),
     Commit(CommitReport),
     Log(Vec<CommitRecord>),
+    FileLog(FileLog),
+    Cat(CatReport),
     Restore(RestoreReport),
+    RestoreCopy(RestoreReport),
     Checkpoint(CheckpointInfo),
     Clone(CloneReport),
 }
@@ -97,7 +123,7 @@ enum Output {
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     let json = cli.json;
-    match run(cli.command).await {
+    match run(cli.command, json).await {
         Ok(output) => {
             if json {
                 println!("{}", output.json());
@@ -120,7 +146,7 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(command: Command) -> lifeboat::Result<Output> {
+async fn run(command: Command, json: bool) -> lifeboat::Result<Output> {
     let cwd = std::env::current_dir().map_err(|e| Error::Io {
         path: PathBuf::from("."),
         source: e,
@@ -152,7 +178,11 @@ async fn run(command: Command) -> lifeboat::Result<Output> {
             };
             Ok(Output::Commit(folder.commit_with(options).await?))
         }
-        Command::Log { store, limit } => {
+        Command::Log {
+            store,
+            limit,
+            path: None,
+        } => {
             let location = match store {
                 Some(url) => StoreLocation::parse(&url)?,
                 None => Folder::open(lifeboat::find_folder(&cwd)?)
@@ -162,8 +192,51 @@ async fn run(command: Command) -> lifeboat::Result<Output> {
             };
             Ok(Output::Log(lifeboat::log(&location, limit).await?))
         }
-        Command::Restore { store_url, dir } => Ok(Output::Restore(
+        Command::Log {
+            store,
+            limit,
+            path: Some(path),
+        } => {
+            let (location, path) = locate(&cwd, store, &path).await?;
+            Ok(Output::FileLog(
+                lifeboat::file_log(&location, &path, limit).await?,
+            ))
+        }
+        Command::Cat {
+            path,
+            commit,
+            output,
+            store,
+        } => {
+            let (location, path) = locate(&cwd, store, &path).await?;
+            match output {
+                Some(output) => Ok(Output::Cat(
+                    lifeboat::cat_to_file(&location, &path, commit, cwd.join(output)).await?,
+                )),
+                None if json => Err(Error::Invalid(
+                    "cat --json needs --output <file>: standard output carries the JSON".into(),
+                )),
+                None => {
+                    let mut stdout = tokio::io::stdout();
+                    Ok(Output::Cat(
+                        lifeboat::cat(&location, &path, commit, &mut stdout).await?,
+                    ))
+                }
+            }
+        }
+        Command::Restore {
+            store_url,
+            dir,
+            commit: None,
+        } => Ok(Output::Restore(
             lifeboat::restore(&store_url, cwd.join(dir)).await?,
+        )),
+        Command::Restore {
+            store_url,
+            dir,
+            commit: Some(commit),
+        } => Ok(Output::RestoreCopy(
+            lifeboat::restore_copy(&store_url, cwd.join(dir), commit).await?,
         )),
         Command::Checkpoint { name } => {
             let mut folder = Folder::open(lifeboat::find_folder(&cwd)?).await?;
@@ -183,6 +256,27 @@ async fn run(command: Command) -> lifeboat::Result<Output> {
     }
 }
 
+/// The store and the stored path for `log <path>` and `cat`: with
+/// `--store`, the path is taken from the top of the folder; otherwise it is
+/// relative to the current directory, inside the current lifeboat folder.
+async fn locate(
+    cwd: &std::path::Path,
+    store: Option<String>,
+    path: &std::path::Path,
+) -> lifeboat::Result<(StoreLocation, String)> {
+    match store {
+        Some(url) => Ok((
+            StoreLocation::parse(&url)?,
+            lifeboat::stored_path(&path.to_string_lossy())?,
+        )),
+        None => {
+            let folder = Folder::open(lifeboat::find_folder(cwd)?).await?;
+            let stored = folder.stored_path(&cwd.join(path))?;
+            Ok((folder.location().clone(), stored))
+        }
+    }
+}
+
 impl Output {
     fn json(&self) -> serde_json::Value {
         let value = match self {
@@ -190,7 +284,9 @@ impl Output {
             Output::Status(r) => serde_json::to_value(r),
             Output::Commit(r) => serde_json::to_value(r),
             Output::Log(commits) => Ok(json!({ "commits": commits })),
-            Output::Restore(r) => serde_json::to_value(r),
+            Output::FileLog(r) => serde_json::to_value(r),
+            Output::Cat(r) => serde_json::to_value(r),
+            Output::Restore(r) | Output::RestoreCopy(r) => serde_json::to_value(r),
             Output::Checkpoint(r) => serde_json::to_value(r),
             Output::Clone(r) => serde_json::to_value(r),
         };
@@ -250,8 +346,51 @@ impl Output {
                 }
                 out
             }
+            Output::FileLog(log) => {
+                if log.versions.is_empty() {
+                    return format!("No commit has stored {}.\n", log.path);
+                }
+                let mut out = String::new();
+                for v in &log.versions {
+                    out.push_str(&format!("commit {}  {}  {}\n", v.number, v.time, v.message));
+                    let change = match v.change {
+                        Change::Added => "added",
+                        Change::Modified => "modified",
+                        Change::Deleted => "deleted",
+                    };
+                    match (v.size, &v.sha256) {
+                        (Some(size), Some(sha256)) => out.push_str(&format!(
+                            "  {change:<9} {}  {}  sha256 {sha256}\n",
+                            log.path,
+                            human_bytes(size)
+                        )),
+                        _ => out.push_str(&format!("  {change:<9} {}\n", log.path)),
+                    }
+                    out.push('\n');
+                }
+                out
+            }
+            // The bytes went to standard output already.
+            Output::Cat(r) if r.output.is_none() => String::new(),
+            Output::Cat(r) => format!(
+                "Wrote {} as of commit {} (changed in commit {}) to {}: {}.\n",
+                r.path,
+                r.commit,
+                r.changed_in,
+                r.output.as_deref().unwrap_or("standard output"),
+                human_bytes(r.size)
+            ),
             Output::Restore(r) => format!(
                 "Restored commit {} of {} into {}: {} files, {}.\n",
+                r.commit,
+                r.store,
+                r.folder,
+                r.files,
+                human_bytes(r.bytes)
+            ),
+            Output::RestoreCopy(r) => format!(
+                "Restored commit {} of {} into {} as a plain copy (no .lifeboat/, not connected \
+                 to the store): {} files, {}.\n",
                 r.commit,
                 r.store,
                 r.folder,

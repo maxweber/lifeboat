@@ -9,8 +9,8 @@ use slatedb::WriteBatch;
 use crate::chunks::{self, ChunkJob};
 use crate::error::{Error, IoContext, Result};
 use crate::format::{
-    commit_key, decode_entry, encode_entry, file_key, CommitRecord, Content, Head, Meta, HEAD_KEY,
-    META_KEY,
+    commit_key, decode_entry, encode_entry, file_key, version_key, CommitRecord, Content, Head,
+    Meta, FORMAT_VERSION, HEAD_KEY, META_KEY, TOMBSTONE,
 };
 use crate::local::{self, Config, FolderLock, Known, LocalState};
 use crate::location::StoreLocation;
@@ -150,14 +150,19 @@ impl Folder {
         let existing = match current_epoch(&location).await? {
             None => None,
             Some(epoch) => {
-                let (stored, head) = stored_state(&location, false).await?;
-                if !stored.entries.is_empty() {
+                let (stored, head, unfinished) = stored_state(&location, false).await?;
+                if unfinished {
+                    // An earlier `init` created the store but stopped
+                    // before its first write. Finish creating it.
+                    None
+                } else if !stored.entries.is_empty() {
                     return Err(Error::StoreNotEmpty {
                         store: location.url().to_string(),
                         files: stored.entries.len(),
                     });
+                } else {
+                    Some((epoch, stored.head, head.token))
                 }
-                Some((epoch, stored.head, head.token))
             }
         };
         std::fs::create_dir_all(&root).at(&root)?;
@@ -213,6 +218,8 @@ impl Folder {
             claiming_epoch: None,
             last_token,
             pending_token: None,
+            // Just created, or checked while reading the existing store.
+            store_format: Some(FORMAT_VERSION),
         };
         // The config goes last: it is what makes the folder "connected".
         local::write_state(root, &state)?;
@@ -266,7 +273,7 @@ impl Folder {
             None => {
                 // The cache is gone or damaged: rebuild it from the store.
                 // The writer epoch and id stay as they are in config.json.
-                let (state, _) = stored_state(&location, true).await?;
+                let (state, _, _) = stored_state(&location, true).await?;
                 local::write_state(&root, &state)?;
                 state
             }
@@ -308,6 +315,16 @@ impl Folder {
     /// This folder's writer id (recorded with every commit it makes).
     pub fn writer_id(&self) -> &str {
         &self.config.writer_id
+    }
+
+    /// The stored name of `path` (absolute, or relative to the folder), as
+    /// used by [`crate::file_log`] and [`crate::cat`]. The whole folder is
+    /// refused: give a file.
+    pub fn stored_path(&self, path: &Path) -> Result<String> {
+        let given = path.to_string_lossy().into_owned();
+        scan::normalize_paths(&self.root, std::slice::from_ref(&given))?
+            .pop()
+            .ok_or_else(|| Error::Invalid(format!("{given} is the whole folder; give a file path")))
     }
 
     /// Compares the folder with the latest commit. Works offline: it only
@@ -400,7 +417,7 @@ impl Folder {
             // when its process stopped: it reached the store, but the local
             // cache was not updated. The folder is up to date; only the
             // cache is behind.
-            let (rebuilt, _) = stored_state(&self.location, false).await?;
+            let (rebuilt, _, _) = stored_state(&self.location, false).await?;
             self.state.head = rebuilt.head;
             self.state.entries = rebuilt.entries;
             local::write_state(&self.root, &self.state)?;
@@ -441,17 +458,26 @@ impl Folder {
             modified: paths(&changes.modified),
             deleted: changes.deleted.clone(),
         };
+        // Every changed path is written twice: `file/<path>` is the latest
+        // entry (overwritten), `version/<path>\0<number>` keeps this
+        // version for good. Both are in this one batch, so the history
+        // never differs from the latest state.
         let mut batch = WriteBatch::new();
         for scanned in changed() {
-            batch.put(
-                file_key(&scanned.entry.path),
-                encode_entry(&scanned.entry, &scanned.inline),
-            );
+            let path = &scanned.entry.path;
+            let value = encode_entry(&scanned.entry, &scanned.inline);
+            batch.put(version_key(path, number), &value);
+            batch.put(file_key(path), value);
         }
         for path in &changes.deleted {
             batch.delete(file_key(path));
+            batch.put(version_key(path, number), TOMBSTONE);
         }
         batch.put(commit_key(number), to_json(&record));
+        if writer.unfinished() {
+            // The store's creation stopped before its first write.
+            batch.put(META_KEY, to_json(&Meta::current()));
+        }
         let token = local::random_hex();
         let new_head = Head {
             commit: number,
@@ -566,7 +592,32 @@ impl Folder {
     ///   made or saw (same commit token, see [`Self::newest_commit_is_mine`]):
     ///   whoever opened the store since then did not commit, so taking
     ///   over loses nothing.
+    ///
+    /// The first time, it also checks the store's storage format and notes
+    /// the result in config.json.
     async fn open_writer(&mut self) -> Result<Writer> {
+        let mut writer = self.claim_writer().await?;
+        if self.config.store_format == Some(FORMAT_VERSION) {
+            return Ok(writer);
+        }
+        if let Err(e) = writer.check_format(&self.location).await {
+            let _ = writer.close().await;
+            return Err(e);
+        }
+        if !writer.unfinished() {
+            // An unfinished store gets its `meta` with the next commit and
+            // is checked again until then.
+            self.config.store_format = Some(FORMAT_VERSION);
+            if let Err(e) = local::write_config(&self.root, &self.config) {
+                let _ = writer.close().await;
+                return Err(e);
+            }
+        }
+        Ok(writer)
+    }
+
+    /// Opens the store for writing; see [`Self::open_writer`].
+    async fn claim_writer(&mut self) -> Result<Writer> {
         let mut expected = self.config.writer_epoch;
         if let Some(pending) = self.config.claiming_epoch {
             if current_epoch(&self.location).await? == Some(pending) {
@@ -685,12 +736,14 @@ async fn create_store(location: &StoreLocation, writer_id: &str) -> Result<(u64,
 
 /// Reads the store's file entries and head into a fresh local cache.
 /// Every file will be re-read once on the next scan, because we cannot know
-/// what is on this disk.
+/// what is on this disk. The flag says whether the store is unfinished (see
+/// [`Reader::unfinished`]).
 pub(crate) async fn stored_state(
     location: &StoreLocation,
     rebuilt: bool,
-) -> Result<(LocalState, Head)> {
+) -> Result<(LocalState, Head, bool)> {
     let reader = Reader::open(location).await?;
+    let unfinished = reader.unfinished();
     let result = async {
         let head = reader.head().await?;
         let mut entries = std::collections::BTreeMap::new();
@@ -710,7 +763,7 @@ pub(crate) async fn stored_state(
             rebuilt,
             entries,
         };
-        Ok((state, head))
+        Ok((state, head, unfinished))
     }
     .await;
     reader.close().await?;

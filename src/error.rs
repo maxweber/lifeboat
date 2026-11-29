@@ -101,6 +101,40 @@ pub enum Error {
     #[error("no checkpoint named {0:?}")]
     CheckpointNotFound(String),
 
+    /// The store was written in a storage format this lifeboat cannot use.
+    #[error(
+        "the store {store} uses storage format {found}, but this lifeboat only works with \
+         format {expected}; there is no upgrade, so start a new store"
+    )]
+    UnsupportedFormat {
+        /// The store URL.
+        store: String,
+        /// The format the store says it has (`unknown` without a `meta` key).
+        found: String,
+        /// The format this lifeboat writes and reads.
+        expected: u32,
+    },
+
+    /// A commit number that the store does not have.
+    #[error("the store has no commit {commit} (its latest commit is {latest})")]
+    CommitNotFound {
+        /// The commit number asked for.
+        commit: u64,
+        /// The store's latest commit number.
+        latest: u64,
+    },
+
+    /// A path that did not exist at the commit asked for.
+    #[error("{path} does not exist at commit {commit}: {why}")]
+    FileNotFound {
+        /// The path asked for.
+        path: String,
+        /// The commit asked for.
+        commit: u64,
+        /// What the history says, for example "it was deleted in commit 5".
+        why: String,
+    },
+
     /// The caller asked for something lifeboat cannot do.
     #[error("{0}")]
     Invalid(String),
@@ -164,6 +198,9 @@ impl Error {
             Error::TargetNotEmpty(_) => "target_not_empty",
             Error::CheckpointExists(_) => "checkpoint_exists",
             Error::CheckpointNotFound(_) => "checkpoint_not_found",
+            Error::UnsupportedFormat { .. } => "unsupported_format",
+            Error::CommitNotFound { .. } => "commit_not_found",
+            Error::FileNotFound { .. } => "file_not_found",
             Error::Invalid(_) => "invalid",
             Error::Corrupt(_) => "corrupt",
             Error::Io { .. } => "io",

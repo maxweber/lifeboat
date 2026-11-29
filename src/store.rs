@@ -1,17 +1,23 @@
 //! The SlateDB side of a store: opening its database for writing or
-//! reading, writing a commit, listing commits, checkpoints and clones.
+//! reading, writing a commit, listing commits, reading the history,
+//! checkpoints and clones.
 
+use std::future::Future;
 use std::time::Duration;
 
 use serde::Serialize;
 use slatedb::admin::{Admin, CloneSourceSpec};
+use slatedb::bytes::Bytes;
 use slatedb::config::{
     CheckpointOptions, CheckpointScope, GarbageCollectorOptions, ScanOptions, Settings,
 };
 use slatedb::{Db, DbIterator, DbReader, DbReaderMode, IterationOrder, WriteBatch};
 
 use crate::error::{Error, Result};
-use crate::format::{CommitRecord, Head, COMMIT_PREFIX, FILE_PREFIX, HEAD_KEY};
+use crate::format::{
+    commit_key, version_prefix, version_suffix, CommitRecord, Head, CHUNK_SIZE, COMMIT_PREFIX,
+    FILE_PREFIX, FORMAT_VERSION, HEAD_KEY, META_KEY, VERSION_PREFIX,
+};
 use crate::location::StoreLocation;
 
 /// How often SlateDB's compactor and compaction worker look for work while
@@ -55,12 +61,47 @@ pub(crate) async fn collect_garbage(location: &StoreLocation) -> Result<()> {
     Ok(())
 }
 
+/// Checks the store's `meta` value: the store must have exactly
+/// [`FORMAT_VERSION`]. Returns `true` for an unfinished store, one with
+/// neither `meta` nor `head`: its creation stopped before the first write,
+/// so it holds no data in any format. `has_head` is only asked then.
+async fn check_format<F, Fut>(
+    location: &StoreLocation,
+    meta: Option<Bytes>,
+    has_head: F,
+) -> Result<bool>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<bool>>,
+{
+    let unsupported = |found: String| Error::UnsupportedFormat {
+        store: location.url().to_string(),
+        found,
+        expected: FORMAT_VERSION,
+    };
+    let Some(meta) = meta else {
+        return if has_head().await? {
+            Err(unsupported("unknown".into()))
+        } else {
+            Ok(true)
+        };
+    };
+    let value: serde_json::Value =
+        serde_json::from_slice(&meta).map_err(|e| Error::Corrupt(format!("meta: {e}")))?;
+    match value.get("format").and_then(|f| f.as_u64()) {
+        Some(format) if format == u64::from(FORMAT_VERSION) => Ok(false),
+        Some(format) => Err(unsupported(format.to_string())),
+        None => Err(Error::Corrupt("meta has no format version".into())),
+    }
+}
+
 /// The store opened for writing. Only one writer can be active per store:
 /// opening a new one "fences" the older one, whose writes then fail with
 /// [`Error::Fenced`].
 pub(crate) struct Writer {
     db: Db,
     epoch: u64,
+    unfinished: bool,
 }
 
 impl Writer {
@@ -80,7 +121,37 @@ impl Writer {
         }
         let db = builder.build().await?;
         let epoch = db.manifest().writer_epoch();
-        Ok(Self { db, epoch })
+        Ok(Self {
+            db,
+            epoch,
+            unfinished: false,
+        })
+    }
+
+    /// Checks that the store has lifeboat's storage format, refusing
+    /// others with [`Error::UnsupportedFormat`].
+    ///
+    /// The format is a key inside the database, so it can only be read
+    /// after opening (which has already fenced any older writer). The key
+    /// never changes, so it sits in the oldest table files and finding it
+    /// costs a few requests more with every commit since the last
+    /// compaction. A folder therefore checks once and remembers the result
+    /// (see `Folder::open_writer`).
+    pub(crate) async fn check_format(&mut self, location: &StoreLocation) -> Result<()> {
+        let meta = self.db.get(META_KEY).await?;
+        let db = &self.db;
+        self.unfinished = check_format(location, meta, || async {
+            Ok(db.get(HEAD_KEY).await?.is_some())
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// True when [`Self::check_format`] found no `meta` yet (the store's
+    /// creation was interrupted before the first write). The next commit
+    /// writes it.
+    pub(crate) fn unfinished(&self) -> bool {
+        self.unfinished
     }
 
     /// This writer's epoch (a counter SlateDB bumps for every new writer).
@@ -131,14 +202,21 @@ impl Writer {
     }
 }
 
+/// How many bytes one request fetches while scanning the whole history.
+/// SlateDB's default is one table block (a few KiB) per request; the
+/// history can be large, so fewer, bigger requests are cheaper.
+const HISTORY_READ_AHEAD: usize = CHUNK_SIZE as usize;
+
 /// The store opened read-only. Reading never changes the store and never
 /// fences a writer.
 pub(crate) struct Reader {
     reader: DbReader,
+    unfinished: bool,
 }
 
 impl Reader {
-    /// Opens an existing store for reading.
+    /// Opens an existing store for reading. A store in another storage
+    /// format is refused with [`Error::UnsupportedFormat`].
     pub(crate) async fn open(location: &StoreLocation) -> Result<Self> {
         if current_epoch(location).await?.is_none() {
             return Err(Error::StoreNotFound(location.url().to_string()));
@@ -150,7 +228,27 @@ impl Reader {
             .with_reader_mode(DbReaderMode::FollowLatest)
             .build()
             .await?;
-        Ok(Self { reader })
+        let format = async {
+            let meta = reader.get(META_KEY).await?;
+            check_format(location, meta, || async {
+                Ok(reader.get(HEAD_KEY).await?.is_some())
+            })
+            .await
+        }
+        .await;
+        match format {
+            Ok(unfinished) => Ok(Self { reader, unfinished }),
+            Err(e) => {
+                let _ = reader.close().await;
+                Err(e)
+            }
+        }
+    }
+
+    /// True when the store's creation was interrupted before its first
+    /// write (no `meta`, no `head`): it holds nothing yet.
+    pub(crate) fn unfinished(&self) -> bool {
+        self.unfinished
     }
 
     /// The latest commit number and its writer (commit 0 when there is none).
@@ -161,6 +259,69 @@ impl Reader {
     /// Iterates over all `file/` entries, in path order.
     pub(crate) async fn files(&self) -> Result<DbIterator> {
         Ok(self.reader.scan_prefix(FILE_PREFIX, ..).await?)
+    }
+
+    /// The commit record of commit `number`, if there is one.
+    pub(crate) async fn commit(&self, number: u64) -> Result<Option<CommitRecord>> {
+        match self.reader.get(commit_key(number)).await? {
+            None => Ok(None),
+            Some(value) => serde_json::from_slice(&value)
+                .map(Some)
+                .map_err(|e| Error::Corrupt(format!("commit record: {e}"))),
+        }
+    }
+
+    /// Iterates over the history of `path`, oldest first. Keys are
+    /// `version/<path>\0<commit>`, values file entries or tombstones.
+    pub(crate) async fn versions(&self, path: &str) -> Result<DbIterator> {
+        Ok(self.reader.scan_prefix(version_prefix(path), ..).await?)
+    }
+
+    /// The newest history entry of `path` from commit `number` or before:
+    /// its key and value.
+    pub(crate) async fn version_at(
+        &self,
+        path: &str,
+        number: u64,
+    ) -> Result<Option<(Bytes, Bytes)>> {
+        let options = ScanOptions {
+            order: IterationOrder::Descending,
+            ..ScanOptions::default()
+        };
+        let mut iter = self
+            .reader
+            .scan_prefix_with_options(version_prefix(path), ..=version_suffix(number), &options)
+            .await?;
+        Ok(iter.next().await?.map(|kv| (kv.key, kv.value)))
+    }
+
+    /// The key of the oldest history entry of `path` after commit `number`.
+    pub(crate) async fn first_version_after(
+        &self,
+        path: &str,
+        number: u64,
+    ) -> Result<Option<Bytes>> {
+        let mut iter = self
+            .reader
+            .scan_prefix(
+                version_prefix(path),
+                version_suffix(number.saturating_add(1))..,
+            )
+            .await?;
+        Ok(iter.next().await?.map(|kv| kv.key))
+    }
+
+    /// Iterates over the whole history of every path, sorted by path, and
+    /// for each path oldest first.
+    pub(crate) async fn all_versions(&self) -> Result<DbIterator> {
+        let options = ScanOptions {
+            read_ahead_bytes: HISTORY_READ_AHEAD,
+            ..ScanOptions::default()
+        };
+        Ok(self
+            .reader
+            .scan_prefix_with_options(VERSION_PREFIX, .., &options)
+            .await?)
     }
 
     /// The newest `limit` commits (all when `None`), newest first.

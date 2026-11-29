@@ -64,6 +64,10 @@ pub(crate) struct Config {
     /// whether the store's newest commit is exactly that one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_token: Option<String>,
+    /// The store's storage format, once lifeboat has checked it (a store
+    /// never changes its format). Without it, the next commit checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_format: Option<u32>,
 }
 
 /// `.lifeboat/state.json`
