@@ -73,19 +73,21 @@ pub async fn restore_at(location: StoreLocation, dir: impl AsRef<Path>) -> Resul
         bytes: entries.values().map(|k| k.entry.size).sum(),
         chunks_downloaded,
     };
-    local::write_config(
-        &root,
-        &Config {
-            store: location.url().to_string(),
-        },
-    )?;
     local::write_state(
         &root,
         &LocalState {
             head,
-            writer_epoch,
-            epoch_is_ours: false,
+            rebuilt: false,
             entries,
+        },
+    )?;
+    local::write_config(
+        &root,
+        &Config {
+            store: location.url().to_string(),
+            writer_id: local::new_writer_id(),
+            writer_epoch,
+            claiming_epoch: None,
         },
     )?;
     Ok(report)
@@ -96,7 +98,7 @@ type Scanned = (u64, BTreeMap<String, Known>, Vec<FileEntry>, Vec<FileEntry>);
 /// Reads all file entries. Writes the inline (small) files right away and
 /// returns the big files and symlinks for later.
 async fn write_small_files(reader: &Reader, root: &Path) -> Result<Scanned> {
-    let head = reader.head().await?;
+    let head = reader.head().await?.commit;
     let started_ns = now_ns();
     let mut entries = BTreeMap::new();
     let mut big_files = Vec::new();

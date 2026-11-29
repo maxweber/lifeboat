@@ -1,19 +1,23 @@
 //! The local state folder `.lifeboat/` inside the working folder.
 //!
-//! It holds two small files:
-//! - `config.json`: which store this folder belongs to.
+//! It holds three small files:
+//! - `config.json`: which store this folder belongs to, this folder's
+//!   writer id and the SlateDB writer epoch it last held. This file is the
+//!   folder's identity; it is written with `fsync` and never rebuilt.
 //! - `state.json`: a cache of what the store contains (the last known file
-//!   entries, the latest commit number and the writer epoch). It makes
-//!   `status` and `commit` fast because unchanged files are recognised by
-//!   size and modification time without reading them.
+//!   entries and the latest commit number). It makes `status` and `commit`
+//!   fast because unchanged files are recognised without reading them.
+//!   Losing it is fine: lifeboat rebuilds it from the store.
+//! - `lock`: held by every lifeboat command working in the folder, so two
+//!   commands never run at the same time. A second command waits.
 //!
-//! The folder is never committed. Losing `state.json` is fine: lifeboat
-//! rebuilds it from the store.
+//! The folder is never committed.
 
 use std::collections::BTreeMap;
-use std::fs::Metadata;
+use std::fs::{File, Metadata, TryLockError};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -22,8 +26,12 @@ use crate::format::FileEntry;
 
 /// Name of the local state folder.
 pub const STATE_DIR: &str = ".lifeboat";
-const CONFIG_FILE: &str = "config.json";
+pub(crate) const CONFIG_FILE: &str = "config.json";
 const STATE_FILE: &str = "state.json";
+const LOCK_FILE: &str = "lock";
+
+/// How long a command waits for another lifeboat command in the same folder.
+const LOCK_WAIT: Duration = Duration::from_secs(10 * 60);
 
 /// A file whose modification time is this close to (or after) the moment
 /// lifeboat last looked at it is read again next time. File systems store
@@ -36,6 +44,17 @@ const RACY_WINDOW_NS: i64 = 2_000_000_000;
 pub(crate) struct Config {
     /// The store URL.
     pub store: String,
+    /// A random id for this folder. Every commit records it (in the `head`
+    /// key), so the folder can recognise that the newest commit is its own.
+    pub writer_id: String,
+    /// The SlateDB writer epoch this folder last held or saw. The next
+    /// commit only goes ahead if nobody else opened the store since then.
+    pub writer_epoch: u64,
+    /// Set just before opening the store: the epoch that opening will claim.
+    /// If the process dies before it can record the new epoch, the next
+    /// command sees this and knows the claim was its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claiming_epoch: Option<u64>,
 }
 
 /// `.lifeboat/state.json`
@@ -43,15 +62,12 @@ pub(crate) struct Config {
 pub(crate) struct LocalState {
     /// The latest commit number this folder knows the store has.
     pub head: u64,
-    /// The SlateDB writer epoch this folder last held or saw. The next
-    /// commit only goes ahead if nobody else opened the store for writing
-    /// since then.
-    pub writer_epoch: u64,
-    /// True when this folder itself opened the store with `writer_epoch`
-    /// (false when it only saw that epoch, after `restore` or `init`). Then
-    /// every commit made since that epoch came from this folder.
+    /// True when the cache was rebuilt from the store (because it was lost
+    /// or damaged). Then lifeboat cannot tell a deleted file from one that
+    /// was never in this folder, so the next commit refuses to delete
+    /// stored files unless forced.
     #[serde(default)]
-    pub epoch_is_ours: bool,
+    pub rebuilt: bool,
     /// The stored file entries, by path.
     pub entries: BTreeMap<String, Known>,
 }
@@ -76,11 +92,27 @@ fn state_dir(root: &Path) -> PathBuf {
     root.join(STATE_DIR)
 }
 
-/// Writes `.lifeboat/config.json`, creating the folder if needed.
-pub(crate) fn write_config(root: &Path, config: &Config) -> Result<()> {
+/// Creates `.lifeboat/`, refusing a symlink in its place.
+fn ensure_state_dir(root: &Path) -> Result<PathBuf> {
     let dir = state_dir(root);
-    std::fs::create_dir_all(&dir).at(&dir)?;
-    write_json_atomically(&dir.join(CONFIG_FILE), config)
+    match std::fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(Error::Invalid(format!(
+                "{} is a symlink; lifeboat will not write through it",
+                dir.display()
+            )))
+        }
+        Ok(_) => {}
+        Err(_) => std::fs::create_dir_all(&dir).at(&dir)?,
+    }
+    Ok(dir)
+}
+
+/// Writes `.lifeboat/config.json` durably (fsync of file and folder).
+pub(crate) fn write_config(root: &Path, config: &Config) -> Result<()> {
+    let dir = ensure_state_dir(root)?;
+    let bytes = serde_json::to_vec_pretty(config).expect("config always serializes");
+    write_durably(&dir.join(CONFIG_FILE), &bytes)
 }
 
 /// Reads `.lifeboat/config.json`.
@@ -103,19 +135,85 @@ pub(crate) fn read_state(root: &Path) -> Option<LocalState> {
     serde_json::from_slice(&bytes).ok()
 }
 
-/// Writes `.lifeboat/state.json` (to a temporary file first, then renamed,
-/// so a crash never leaves a half-written file behind).
+/// Writes `.lifeboat/state.json` durably.
 pub(crate) fn write_state(root: &Path, state: &LocalState) -> Result<()> {
-    let dir = state_dir(root);
-    std::fs::create_dir_all(&dir).at(&dir)?;
-    write_json_atomically(&dir.join(STATE_FILE), state)
+    let dir = ensure_state_dir(root)?;
+    let bytes = serde_json::to_vec(state).expect("local state always serializes");
+    write_durably(&dir.join(STATE_FILE), &bytes)
 }
 
-fn write_json_atomically<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    let tmp = path.with_extension("json.tmp");
-    let bytes = serde_json::to_vec_pretty(value).expect("local state always serializes");
-    std::fs::write(&tmp, bytes).at(&tmp)?;
-    std::fs::rename(&tmp, path).at(path)
+/// Writes a temporary file, flushes it to disk, renames it into place and
+/// flushes the folder, so after a crash the file is either old or new,
+/// never half-written or missing.
+pub(crate) fn write_durably(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    let mut file = File::create(&tmp).at(&tmp)?;
+    file.write_all(bytes).at(&tmp)?;
+    file.sync_all().at(&tmp)?;
+    drop(file);
+    std::fs::rename(&tmp, path).at(path)?;
+    sync_dir(path.parent().unwrap_or(Path::new(".")))
+}
+
+/// Flushes a folder's entries (new names, renames) to disk.
+pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
+    File::open(dir).at(dir)?.sync_all().at(dir)
+}
+
+/// The folder lock: held by a command for as long as it works in the folder.
+pub(crate) struct FolderLock {
+    _file: File,
+}
+
+impl FolderLock {
+    /// Takes the lock on `<root>/.lifeboat/lock`. If another command holds
+    /// it, waits until it is released (at most [`LOCK_WAIT`]).
+    pub(crate) async fn acquire(root: &Path) -> Result<Self> {
+        let dir = ensure_state_dir(root)?;
+        let path = dir.join(LOCK_FILE);
+        let file = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .at(&path)?;
+        let deadline = Instant::now() + LOCK_WAIT;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { _file: file }),
+                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(TryLockError::WouldBlock) => return Err(Error::Busy(root.to_path_buf())),
+                Err(TryLockError::Error(e)) => return Err(e).at(&path),
+            }
+        }
+    }
+}
+
+/// A new random writer id like `myhost-3f9a0c1e5b7d2a46`.
+pub(crate) fn new_writer_id() -> String {
+    let host = std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .take(32)
+        .collect::<String>();
+    let mut random = [0u8; 8];
+    let filled =
+        File::open("/dev/urandom").and_then(|mut f| std::io::Read::read_exact(&mut f, &mut random));
+    if filled.is_err() {
+        // Extremely unlikely; fall back to time and process id.
+        let mix = now_ns() as u64 ^ (u64::from(std::process::id()) << 32);
+        random = mix.to_le_bytes();
+    }
+    let host = if host.is_empty() {
+        "folder".to_string()
+    } else {
+        host
+    };
+    format!("{host}-{}", hex::encode(random))
 }
 
 /// Finds the working folder that contains `start`: the nearest folder,
@@ -151,7 +249,7 @@ fn system_time_ns(t: SystemTime) -> i64 {
 
 /// The inverse of [`system_time_ns`].
 pub(crate) fn ns_to_system_time(ns: i64) -> SystemTime {
-    let abs = std::time::Duration::from_nanos(ns.unsigned_abs());
+    let abs = Duration::from_nanos(ns.unsigned_abs());
     if ns >= 0 {
         UNIX_EPOCH + abs
     } else {

@@ -88,8 +88,8 @@ impl Writer {
         self.epoch
     }
 
-    /// Number of the latest commit (0 when there is none).
-    pub(crate) async fn head(&self) -> Result<u64> {
+    /// The latest commit number and its writer (commit 0 when there is none).
+    pub(crate) async fn head(&self) -> Result<Head> {
         decode_head(self.db.get(HEAD_KEY).await?)
     }
 
@@ -153,8 +153,8 @@ impl Reader {
         Ok(Self { reader })
     }
 
-    /// Number of the latest commit (0 when there is none).
-    pub(crate) async fn head(&self) -> Result<u64> {
+    /// The latest commit number and its writer (commit 0 when there is none).
+    pub(crate) async fn head(&self) -> Result<Head> {
         decode_head(self.reader.get(HEAD_KEY).await?)
     }
 
@@ -192,12 +192,12 @@ impl Reader {
     }
 }
 
-fn decode_head(value: Option<slatedb::bytes::Bytes>) -> Result<u64> {
+fn decode_head(value: Option<slatedb::bytes::Bytes>) -> Result<Head> {
     match value {
-        None => Ok(0),
-        Some(bytes) => serde_json::from_slice::<Head>(&bytes)
-            .map(|h| h.commit)
-            .map_err(|e| Error::Corrupt(format!("head: {e}"))),
+        None => Ok(Head::default()),
+        Some(bytes) => {
+            serde_json::from_slice::<Head>(&bytes).map_err(|e| Error::Corrupt(format!("head: {e}")))
+        }
     }
 }
 
@@ -273,13 +273,13 @@ pub async fn clone_store(
         .await?;
 
     let reader = Reader::open(dst).await?;
-    let commit = reader.head().await;
+    let head = reader.head().await;
     reader.close().await?;
     Ok(CloneReport {
         source: src.url().to_string(),
         destination: dst.url().to_string(),
         checkpoint: checkpoint.to_string(),
-        commit: commit?,
+        commit: head?.commit,
     })
 }
 

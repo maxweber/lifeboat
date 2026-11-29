@@ -10,9 +10,51 @@ pub enum Error {
     /// A newer writer opened the store, so this folder may no longer commit to it.
     #[error(
         "another machine took over this store; this folder can no longer commit to it \
-         (run `lifeboat init <store-url>` again to re-attach and see the differences)"
+         (to continue from the newest commit, restore the store into a new folder)"
     )]
     Fenced,
+
+    /// Another lifeboat command is working in the same folder.
+    #[error("another lifeboat command kept {0} busy for too long; try again")]
+    Busy(PathBuf),
+
+    /// `init` was pointed at a store that already holds files.
+    #[error(
+        "the store {store} already holds {files} files; use `lifeboat restore {store} <dir>` \
+         to get them into a new folder"
+    )]
+    StoreNotEmpty {
+        /// The store URL.
+        store: String,
+        /// Number of files in the store.
+        files: usize,
+    },
+
+    /// The folder is already connected to a different store.
+    #[error("{folder} is already connected to the store {store}")]
+    AlreadyConnected {
+        /// The working folder.
+        folder: PathBuf,
+        /// The store it is connected to.
+        store: String,
+    },
+
+    /// After a cache rebuild, deletions need `--force`.
+    #[error(
+        "the local cache was rebuilt from the store, so lifeboat cannot tell whether the \
+         {count} stored file(s) missing here ({examples}) were deleted on purpose; \
+         commit with --force to delete them from the store"
+    )]
+    DeletionsNeedForce {
+        /// How many stored files would be deleted.
+        count: usize,
+        /// A few of their paths.
+        examples: String,
+    },
+
+    /// The object store did not answer, even after a few retries.
+    #[error("the object store is unavailable (gave up after retries): {0}")]
+    Unavailable(String),
 
     /// No `.lifeboat/` folder was found.
     #[error("not a lifeboat folder: no .lifeboat/ in {0} or its parents (run `lifeboat init <store-url>` first)")]
@@ -38,7 +80,7 @@ pub enum Error {
     /// The store moved ahead of what this folder knows about.
     #[error(
         "the store has commits this folder has not seen (store is at commit {store}, \
-         folder at {folder}); restore it into a new folder, or run `lifeboat init` again"
+         folder at {folder}); restore the store into a new folder to continue"
     )]
     StaleFolder {
         /// Latest commit number in the store.
@@ -96,10 +138,10 @@ impl From<slatedb::Error> for Error {
     /// SlateDB reports "a newer writer took over" as a closed database with
     /// reason `Fenced`. We turn that into our own clear [`Error::Fenced`].
     fn from(e: slatedb::Error) -> Self {
-        if e.kind() == ErrorKind::Closed(CloseReason::Fenced) {
-            Error::Fenced
-        } else {
-            Error::Db(e)
+        match e.kind() {
+            ErrorKind::Closed(CloseReason::Fenced) => Error::Fenced,
+            ErrorKind::Unavailable => Error::Unavailable(e.to_string()),
+            _ => Error::Db(e),
         }
     }
 }
@@ -109,6 +151,11 @@ impl Error {
     pub fn kind(&self) -> &'static str {
         match self {
             Error::Fenced => "fenced",
+            Error::Busy(_) => "busy",
+            Error::StoreNotEmpty { .. } => "store_not_empty",
+            Error::AlreadyConnected { .. } => "already_connected",
+            Error::DeletionsNeedForce { .. } => "deletions_need_force",
+            Error::Unavailable(_) => "unavailable",
             Error::NotAFolder(_) => "not_a_folder",
             Error::StoreNotFound(_) => "store_not_found",
             Error::StoreExists(_) => "store_exists",

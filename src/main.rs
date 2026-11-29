@@ -9,8 +9,8 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use lifeboat::{
-    CheckpointInfo, CloneReport, CommitRecord, CommitReport, Error, Folder, InitReport,
-    RestoreReport, Status, StoreLocation,
+    CheckpointInfo, CloneReport, CommitOptions, CommitRecord, CommitReport, Error, Folder,
+    InitReport, RestoreReport, Status, StoreLocation,
 };
 use serde_json::json;
 
@@ -43,6 +43,9 @@ enum Command {
         /// Commit message.
         #[arg(short, long, default_value = "")]
         message: String,
+        /// Allow deleting stored files right after the local cache was rebuilt.
+        #[arg(long)]
+        force: bool,
         /// Only commit these files or folders (default: everything).
         paths: Vec<PathBuf>,
     },
@@ -131,13 +134,23 @@ async fn run(command: Command) -> lifeboat::Result<Output> {
             let mut folder = Folder::open(lifeboat::find_folder(&cwd)?).await?;
             Ok(Output::Status(folder.status().await?))
         }
-        Command::Commit { message, paths } => {
+        Command::Commit {
+            message,
+            force,
+            paths,
+        } => {
             let mut folder = Folder::open(lifeboat::find_folder(&cwd)?).await?;
             let paths = paths
                 .iter()
                 .map(|p| cwd.join(p).to_string_lossy().into_owned())
                 .collect::<Vec<_>>();
-            Ok(Output::Commit(folder.commit(&message, &paths).await?))
+            let options = CommitOptions {
+                message,
+                paths,
+                force,
+                ..CommitOptions::default()
+            };
+            Ok(Output::Commit(folder.commit_with(options).await?))
         }
         Command::Log { store, limit } => {
             let location = match store {

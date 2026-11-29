@@ -83,7 +83,7 @@ fn json_output_shapes() {
     let record = &commit["commit"];
     assert_eq!(
         keys(record),
-        ["added", "deleted", "message", "modified", "number", "time"]
+        ["added", "deleted", "message", "modified", "number", "time", "writer"]
     );
     assert_eq!(record["number"], 1);
     assert_eq!(record["message"], "first");

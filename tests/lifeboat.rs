@@ -267,12 +267,15 @@ async fn two_writers_fencing() {
         .collect();
     assert_eq!(messages, vec!["four", "two", "one"]);
 
-    // Re-attaching the old folder shows how it differs from the store.
-    let (mut old, _) = Folder::init(&old_machine, &url).await.unwrap();
-    let status = old.status().await.unwrap();
-    assert_eq!(status.commit, 3);
-    assert_eq!(status.added, vec!["c.txt"]);
-    assert_eq!(status.deleted, vec!["b.txt", "d.txt"]);
+    // `init` does not re-attach a folder to a store that holds files; the
+    // way back is a restore into a new folder.
+    drop(old);
+    assert!(matches!(
+        Folder::init(tmp.path().join("elsewhere"), &url).await,
+        Err(Error::StoreNotEmpty { files: 3, .. })
+    ));
+    let fresh = tmp.path().join("old-again");
+    assert_eq!(restore(&url, &fresh).await.unwrap().commit, 3);
 }
 
 /// A checkpoint names a state; a clone is a new writable store from it
@@ -474,31 +477,26 @@ async fn restore_safety_checks() {
 }
 
 /// If the process dies after a commit is durable but before the local cache
-/// is updated, the next commit notices and carries on. A folder that only
-/// saw the writer epoch (it never wrote with it) refuses instead, because
-/// then the newer commits came from somewhere else.
+/// is updated, the next commit notices the newest commit is its own and
+/// carries on. A folder whose view is behind someone else's commit refuses.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn store_ahead_of_local_cache() {
     let tmp = tempfile::tempdir().unwrap();
+    let url = file_url(&tmp.path().join("bucket"), "agent");
     let work = tmp.path().join("work");
     let state_path = work.join(".lifeboat/state.json");
-    let read_state = || -> serde_json::Value {
-        serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap()
-    };
-    let write_state = |v: &serde_json::Value| std::fs::write(&state_path, v.to_string()).unwrap();
 
     write(&work, "a.txt", "a");
-    let (mut folder, _) = Folder::init(&work, "memory://ahead/agent").await.unwrap();
+    let (mut folder, _) = Folder::init(&work, &url).await.unwrap();
     folder.commit("one", &[]).await.unwrap();
 
     // Commit two lands, but (as if the process died) the cache keeps the
-    // state from before it, except for the epoch claimed when opening.
-    let before = read_state();
+    // state from before it.
+    let before = std::fs::read(&state_path).unwrap();
     write(&work, "b.txt", "b");
     folder.commit("two", &[]).await.unwrap();
-    let mut stale = before.clone();
-    stale["writer_epoch"] = read_state()["writer_epoch"].clone();
-    write_state(&stale);
+    drop(folder);
+    std::fs::write(&state_path, &before).unwrap();
 
     let mut folder = Folder::open(&work).await.unwrap();
     assert_eq!(folder.head(), 1);
@@ -506,19 +504,25 @@ async fn store_ahead_of_local_cache() {
     let three = folder.commit("three", &[]).await.unwrap().commit.unwrap();
     assert_eq!(three.number, 3);
     assert_eq!(three.added, vec!["c.txt"], "b.txt is already in the store");
+    drop(folder);
 
-    // Same, but the cache says this folder never wrote with that epoch.
-    let before = read_state();
+    // Folder B restores, then (racing) A commits once more after B read
+    // the epoch. B's next commit must not overwrite A's newer commit.
+    let b_dir = tmp.path().join("b");
+    restore(&url, &b_dir).await.unwrap();
+    let mut a = Folder::open(&work).await.unwrap();
     write(&work, "d.txt", "d");
-    folder.commit("four", &[]).await.unwrap();
-    let mut stale = before.clone();
-    stale["writer_epoch"] = read_state()["writer_epoch"].clone();
-    stale["epoch_is_ours"] = serde_json::Value::Bool(false);
-    write_state(&stale);
+    a.commit("four", &[]).await.unwrap();
+    drop(a);
+    let a_config = read_json(&work.join(".lifeboat/config.json"));
+    let b_config_path = b_dir.join(".lifeboat/config.json");
+    let mut b_config = read_json(&b_config_path);
+    b_config["writer_epoch"] = a_config["writer_epoch"].clone();
+    std::fs::write(&b_config_path, b_config.to_string()).unwrap();
 
-    let mut folder = Folder::open(&work).await.unwrap();
-    write(&work, "e.txt", "e");
-    let err = folder.commit("five", &[]).await.unwrap_err();
+    let mut b = Folder::open(&b_dir).await.unwrap();
+    write(&b_dir, "e.txt", "e");
+    let err = b.commit("five", &[]).await.unwrap_err();
     assert!(
         matches!(
             err,
@@ -575,12 +579,8 @@ async fn nothing_to_commit_does_not_open_the_store() {
     write(&work, "a.txt", "a");
     let (mut folder, _) = Folder::init(&work, url).await.unwrap();
     folder.commit("one", &[]).await.unwrap();
-    let epoch = || -> serde_json::Value {
-        let state: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(work.join(".lifeboat/state.json")).unwrap())
-                .unwrap();
-        state["writer_epoch"].clone()
-    };
+    let epoch = || read_json(&work.join(".lifeboat/config.json"))["writer_epoch"].clone();
+
     let before = epoch();
     assert!(!folder.commit("again", &[]).await.unwrap().committed);
     assert_eq!(epoch(), before, "no writer was opened");

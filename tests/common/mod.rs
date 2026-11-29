@@ -53,6 +53,11 @@ pub fn snapshot(root: &Path) -> BTreeMap<String, Item> {
     out
 }
 
+/// Reads a JSON file.
+pub fn read_json(path: &Path) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
 /// Writes a file, creating parent folders.
 pub fn write(root: &Path, rel: &str, bytes: impl AsRef<[u8]>) {
     let path = root.join(rel);

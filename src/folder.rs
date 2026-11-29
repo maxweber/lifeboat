@@ -12,19 +12,25 @@ use crate::format::{
     commit_key, decode_entry, encode_entry, file_key, CommitRecord, Content, Head, Meta, HEAD_KEY,
     META_KEY,
 };
-use crate::local::{self, Config, Known, LocalState};
+use crate::local::{self, Config, FolderLock, Known, LocalState};
 use crate::location::StoreLocation;
 use crate::scan::{self, Changes, Scanned};
 use crate::store::{collect_garbage, current_epoch, Reader, Writer};
 
-/// Run SlateDB's garbage collection after every this many commits.
+/// Run SlateDB's garbage collection on every commit whose number is a
+/// multiple of this.
 const GC_EVERY_COMMITS: u64 = 50;
 
 /// A working folder connected to a store.
+///
+/// While a `Folder` exists it holds the folder lock, so other lifeboat
+/// commands in the same folder wait until it is dropped.
 pub struct Folder {
     root: PathBuf,
     location: StoreLocation,
+    config: Config,
     state: LocalState,
+    _lock: FolderLock,
 }
 
 /// What `init` did.
@@ -51,7 +57,7 @@ pub struct Status {
     pub commit: u64,
     /// New files.
     pub added: Vec<String>,
-    /// Files whose content or exec bit changed.
+    /// Files whose content or permissions changed.
     pub modified: Vec<String>,
     /// Files that are gone (or are now ignored).
     pub deleted: Vec<String>,
@@ -91,6 +97,9 @@ pub struct CommitOptions {
     /// Only look at these paths (files or folders, absolute or relative to
     /// the folder). Empty means the whole folder.
     pub paths: Vec<String>,
+    /// Allow deleting stored files right after the local cache was rebuilt
+    /// (see [`Error::DeletionsNeedForce`]).
+    pub force: bool,
     /// Test hook: fail after the chunks are uploaded and before the commit
     /// is written, as if the machine died at that moment.
     #[doc(hidden)]
@@ -109,11 +118,15 @@ pub struct CheckpointInfo {
 }
 
 impl Folder {
-    /// Connects the folder `root` to the store at `url`, creating the store
-    /// if it does not exist yet. The folder is created if needed.
+    /// Connects the folder `root` to the store at `url`. The folder is
+    /// created if needed.
     ///
-    /// If the store already exists, the folder is attached to it and
-    /// [`Folder::status`] then shows how the folder differs from the store.
+    /// - If the store does not exist, it is created.
+    /// - If it exists but holds no files, the folder is attached to it.
+    /// - If it holds files, `init` refuses ([`Error::StoreNotEmpty`]): use
+    ///   [`crate::restore`] to get them into a new folder.
+    /// - Running `init` again in a folder already connected to this store
+    ///   changes nothing.
     pub async fn init(root: impl AsRef<Path>, url: &str) -> Result<(Self, InitReport)> {
         Self::init_at(root, StoreLocation::parse(url)?).await
     }
@@ -125,33 +138,60 @@ impl Folder {
     ) -> Result<(Self, InitReport)> {
         let root = std::path::absolute(root.as_ref()).at(root.as_ref())?;
         std::fs::create_dir_all(&root).at(&root)?;
-        let (state, created) = match current_epoch(&location).await? {
-            None => (create_store(&location).await?, true),
-            Some(_) => (state_from_store(&location).await?, false),
+        let lock = FolderLock::acquire(&root).await?;
+
+        if let Ok(config) = local::read_config(&root) {
+            if config.store != location.url() {
+                return Err(Error::AlreadyConnected {
+                    folder: root,
+                    store: config.store,
+                });
+            }
+            let folder = Self::load(root, location, config, lock).await?;
+            let report = folder.init_report(false);
+            return Ok((folder, report));
+        }
+
+        let writer_id = local::new_writer_id();
+        let (writer_epoch, head, created) = match current_epoch(&location).await? {
+            None => (create_store(&location, &writer_id).await?, 0, true),
+            Some(epoch) => {
+                let stored = stored_state(&location, false).await?;
+                if !stored.entries.is_empty() {
+                    return Err(Error::StoreNotEmpty {
+                        store: location.url().to_string(),
+                        files: stored.entries.len(),
+                    });
+                }
+                (epoch, stored.head, false)
+            }
         };
-        local::write_config(
-            &root,
-            &Config {
-                store: location.url().to_string(),
-            },
-        )?;
-        local::write_state(&root, &state)?;
-        let report = InitReport {
+        let state = LocalState {
+            head,
+            ..LocalState::default()
+        };
+        let config = Config {
             store: location.url().to_string(),
-            folder: root.display().to_string(),
-            created,
-            commit: state.head,
-            files: state.entries.len(),
+            writer_id,
+            writer_epoch,
+            claiming_epoch: None,
         };
+        // The config goes last: it is what makes the folder "connected".
+        local::write_state(&root, &state)?;
+        local::write_config(&root, &config)?;
         let folder = Self {
             root,
             location,
+            config,
             state,
+            _lock: lock,
         };
+        let report = folder.init_report(created);
         Ok((folder, report))
     }
 
-    /// Opens a folder that was set up with `init` or `restore`.
+    /// Opens a folder that was set up with `init` or `restore`. Waits if
+    /// another lifeboat command is working in the folder.
     pub async fn open(root: impl AsRef<Path>) -> Result<Self> {
         let root = std::path::absolute(root.as_ref()).at(root.as_ref())?;
         let config = local::read_config(&root)?;
@@ -162,11 +202,25 @@ impl Folder {
     pub async fn open_at(root: impl AsRef<Path>, location: StoreLocation) -> Result<Self> {
         let root = std::path::absolute(root.as_ref()).at(root.as_ref())?;
         local::read_config(&root)?;
+        let lock = FolderLock::acquire(&root).await?;
+        // Read the config again under the lock: another command may have
+        // changed it while we waited.
+        let config = local::read_config(&root)?;
+        Self::load(root, location, config, lock).await
+    }
+
+    async fn load(
+        root: PathBuf,
+        location: StoreLocation,
+        config: Config,
+        lock: FolderLock,
+    ) -> Result<Self> {
         let state = match local::read_state(&root) {
             Some(state) => state,
             None => {
                 // The cache is gone or damaged: rebuild it from the store.
-                let state = state_from_store(&location).await?;
+                // The writer epoch and id stay as they are in config.json.
+                let state = stored_state(&location, true).await?;
                 local::write_state(&root, &state)?;
                 state
             }
@@ -174,8 +228,20 @@ impl Folder {
         Ok(Self {
             root,
             location,
+            config,
             state,
+            _lock: lock,
         })
+    }
+
+    fn init_report(&self, created: bool) -> InitReport {
+        InitReport {
+            store: self.location.url().to_string(),
+            folder: self.root.display().to_string(),
+            created,
+            commit: self.state.head,
+            files: self.state.entries.len(),
+        }
     }
 
     /// The working folder.
@@ -191,6 +257,11 @@ impl Folder {
     /// Latest commit number this folder knows.
     pub fn head(&self) -> u64 {
         self.state.head
+    }
+
+    /// This folder's writer id (recorded with every commit it makes).
+    pub fn writer_id(&self) -> &str {
+        &self.config.writer_id
     }
 
     /// Compares the folder with the latest commit. Works offline: it only
@@ -230,15 +301,12 @@ impl Folder {
         if changes.is_empty() {
             return Ok(CommitReport::default());
         }
+        self.check_deletions(&changes, options.force)?;
 
         // Step 2: open the store for writing (fails if another machine
-        // took over). First note whether every commit since our recorded
-        // epoch was made by this folder; opening makes the new epoch ours.
-        let only_we_wrote = self.state.epoch_is_ours;
+        // took over).
         let writer = self.open_writer().await?;
-        let result = self
-            .commit_using(&writer, options, only, changes, only_we_wrote)
-            .await;
+        let result = self.commit_using(&writer, options, only, changes).await;
         // Once the commit is durable, a failing close changes nothing: the
         // commit is in the write-ahead log and the next open replays it.
         let _ = writer.close().await;
@@ -258,27 +326,27 @@ impl Folder {
         options: CommitOptions,
         only: Vec<String>,
         mut changes: Changes,
-        only_we_wrote: bool,
     ) -> Result<CommitReport> {
         let head = writer.head().await?;
-        if head != self.state.head {
-            if !only_we_wrote {
+        if head.commit != self.state.head {
+            if head.writer.as_deref() != Some(self.config.writer_id.as_str()) {
                 return Err(Error::StaleFolder {
-                    store: head,
+                    store: head.commit,
                     folder: self.state.head,
                 });
             }
-            // An earlier commit of this folder reached the store, but the
-            // process stopped before it updated the local cache. Nobody
-            // else wrote since (the epoch check proved it), so the store is
-            // simply ahead of our cache: rebuild the cache from it.
-            let rebuilt = state_from_store(&self.location).await?;
+            // The newest commit is this folder's own: it reached the store,
+            // but the process stopped before it updated the local cache.
+            // When this folder made it, it had seen every earlier commit, so
+            // the folder is up to date; only the cache is behind.
+            let rebuilt = stored_state(&self.location, false).await?;
             self.state.head = rebuilt.head;
             self.state.entries = rebuilt.entries;
             changes = self.find_changes(only).await?;
-        }
-        if changes.is_empty() {
-            return Ok(CommitReport::default());
+            if changes.is_empty() {
+                local::write_state(&self.root, &self.state)?;
+                return Ok(CommitReport::default());
+            }
         }
 
         // Step 3: upload new chunks of big files, and wait for all of them.
@@ -291,11 +359,12 @@ impl Folder {
         }
 
         // Step 4: one atomic, durable write with everything else.
-        let number = head + 1;
+        let number = head.commit + 1;
         let record = CommitRecord {
             number,
             time: humantime::format_rfc3339_millis(std::time::SystemTime::now()).to_string(),
             message: options.message,
+            writer: self.config.writer_id.clone(),
             added: paths(&changes.added),
             modified: paths(&changes.modified),
             deleted: changes.deleted.clone(),
@@ -311,7 +380,11 @@ impl Folder {
             batch.delete(file_key(path));
         }
         batch.put(commit_key(number), to_json(&record));
-        batch.put(HEAD_KEY, to_json(&Head { commit: number }));
+        let new_head = Head {
+            commit: number,
+            writer: Some(self.config.writer_id.clone()),
+        };
+        batch.put(HEAD_KEY, to_json(&new_head));
         writer.write_durably(batch).await?;
 
         // Step 5: update the local cache.
@@ -340,6 +413,7 @@ impl Folder {
             self.state.entries.remove(path);
         }
         self.state.head = number;
+        self.state.rebuilt = false;
         local::write_state(&self.root, &self.state)?;
         report.commit = Some(record);
         Ok(report)
@@ -350,7 +424,7 @@ impl Folder {
     pub async fn checkpoint(&mut self, name: &str) -> Result<CheckpointInfo> {
         let writer = self.open_writer().await?;
         let result = async {
-            let commit = writer.head().await?;
+            let commit = writer.head().await?.commit;
             let id = writer.checkpoint(&self.location, name).await?;
             Ok::<_, Error>(CheckpointInfo {
                 name: name.to_string(),
@@ -365,18 +439,88 @@ impl Folder {
         Ok(info)
     }
 
-    /// Opens the store for writing. This only works if no other writer
-    /// opened the store since this folder last did; otherwise it fails
-    /// with [`Error::Fenced`].
-    async fn open_writer(&mut self) -> Result<Writer> {
-        let writer = Writer::open(&self.location, Some(self.state.writer_epoch)).await?;
-        self.state.writer_epoch = writer.epoch();
-        self.state.epoch_is_ours = true;
-        if let Err(e) = local::write_state(&self.root, &self.state) {
-            let _ = writer.close().await;
-            return Err(e);
+    /// After a cache rebuild, deleting stored files needs `force`.
+    fn check_deletions(&self, changes: &Changes, force: bool) -> Result<()> {
+        if !self.state.rebuilt || changes.deleted.is_empty() || force {
+            return Ok(());
         }
-        Ok(writer)
+        let mut examples: Vec<&str> = changes.deleted.iter().take(3).map(|s| s.as_str()).collect();
+        if changes.deleted.len() > 3 {
+            examples.push("...");
+        }
+        Err(Error::DeletionsNeedForce {
+            count: changes.deleted.len(),
+            examples: examples.join(", "),
+        })
+    }
+
+    /// Opens the store for writing.
+    ///
+    /// Normally this only works if nobody else opened the store since this
+    /// folder last did. Two cases still let this folder in, because then no
+    /// other machine has written anything:
+    /// - an earlier run of this folder claimed the epoch but died before it
+    ///   could record it (`claiming_epoch` in config.json says so);
+    /// - the newest commit in the store was made by this folder (its writer
+    ///   id is in `head`): whoever opened the store since then did not
+    ///   commit, so taking over loses nothing.
+    async fn open_writer(&mut self) -> Result<Writer> {
+        let mut expected = self.config.writer_epoch;
+        if let Some(pending) = self.config.claiming_epoch {
+            if current_epoch(&self.location).await? == Some(pending) {
+                expected = pending;
+            }
+        }
+        match self.claim(expected).await {
+            Err(Error::Fenced) => {
+                if !self.newest_commit_is_ours().await? {
+                    return Err(Error::Fenced);
+                }
+                let current = current_epoch(&self.location)
+                    .await?
+                    .ok_or_else(|| Error::StoreNotFound(self.location.url().to_string()))?;
+                self.claim(current).await
+            }
+            other => other,
+        }
+    }
+
+    /// Opens the store expecting writer epoch `expected` (claiming
+    /// `expected + 1`), and records the outcome durably in config.json.
+    async fn claim(&mut self, expected: u64) -> Result<Writer> {
+        self.config.claiming_epoch = Some(expected + 1);
+        local::write_config(&self.root, &self.config)?;
+        match Writer::open(&self.location, Some(expected)).await {
+            Ok(writer) => {
+                self.config.writer_epoch = writer.epoch();
+                self.config.claiming_epoch = None;
+                if let Err(e) = local::write_config(&self.root, &self.config) {
+                    let _ = writer.close().await;
+                    return Err(e);
+                }
+                Ok(writer)
+            }
+            Err(Error::Fenced) => {
+                // Definitely not claimed: someone else holds a newer epoch.
+                self.config.claiming_epoch = None;
+                local::write_config(&self.root, &self.config)?;
+                Err(Error::Fenced)
+            }
+            // Unknown whether the claim happened: keep `claiming_epoch`.
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Was the newest commit in the store made by this folder?
+    async fn newest_commit_is_ours(&self) -> Result<bool> {
+        let reader = Reader::open(&self.location).await?;
+        let head = reader.head().await;
+        reader.close().await?;
+        let head = head?;
+        Ok(
+            head.writer.as_deref() == Some(self.config.writer_id.as_str())
+                && head.commit >= self.state.head,
+        )
     }
 
     /// Runs the (blocking) folder scan on a worker thread, and remembers
@@ -408,33 +552,30 @@ impl Folder {
     }
 }
 
-/// Creates a new, empty store and returns the matching local state.
-async fn create_store(location: &StoreLocation) -> Result<LocalState> {
+/// Creates a new, empty store and returns its writer epoch.
+async fn create_store(location: &StoreLocation, writer_id: &str) -> Result<u64> {
     let writer = Writer::open(location, None).await?;
     let mut batch = WriteBatch::new();
     batch.put(META_KEY, to_json(&Meta::current()));
+    let head = Head {
+        commit: 0,
+        writer: Some(writer_id.to_string()),
+    };
+    batch.put(HEAD_KEY, to_json(&head));
     let written = writer.write_durably(batch).await;
     let epoch = writer.epoch();
     writer.close().await?;
     written?;
-    Ok(LocalState {
-        head: 0,
-        writer_epoch: epoch,
-        epoch_is_ours: true,
-        entries: Default::default(),
-    })
+    Ok(epoch)
 }
 
-/// Rebuilds the local state from the store. Every file will be re-read once
-/// on the next scan, because we cannot know what is on this disk.
-pub(crate) async fn state_from_store(location: &StoreLocation) -> Result<LocalState> {
-    // Read the epoch before the data, so the epoch is never newer than what we saw.
-    let writer_epoch = current_epoch(location)
-        .await?
-        .ok_or_else(|| Error::StoreNotFound(location.url().to_string()))?;
+/// Reads the store's file entries and head into a fresh local cache.
+/// Every file will be re-read once on the next scan, because we cannot know
+/// what is on this disk.
+pub(crate) async fn stored_state(location: &StoreLocation, rebuilt: bool) -> Result<LocalState> {
     let reader = Reader::open(location).await?;
     let result = async {
-        let head = reader.head().await?;
+        let head = reader.head().await?.commit;
         let mut entries = std::collections::BTreeMap::new();
         let mut iter = reader.files().await?;
         while let Some(kv) = iter.next().await? {
@@ -447,8 +588,7 @@ pub(crate) async fn state_from_store(location: &StoreLocation) -> Result<LocalSt
         }
         Ok(LocalState {
             head,
-            writer_epoch,
-            epoch_is_ours: false,
+            rebuilt,
             entries,
         })
     }

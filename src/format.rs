@@ -4,7 +4,7 @@
 //! | key                    | value                                         |
 //! |------------------------|-----------------------------------------------|
 //! | `meta`                 | JSON: format version, chunk size, inline limit |
-//! | `head`                 | JSON: number of the latest commit              |
+//! | `head`                 | JSON: latest commit number and its writer id   |
 //! | `commit/<20 digits>`   | JSON: one [`CommitRecord`]                     |
 //! | `file/<path>`          | one [`FileEntry`], see [`encode_entry`]        |
 
@@ -120,6 +120,9 @@ pub struct CommitRecord {
     pub time: String,
     /// The commit message.
     pub message: String,
+    /// Writer id of the folder that made the commit.
+    #[serde(default)]
+    pub writer: String,
     /// Paths that are new in this commit.
     pub added: Vec<String>,
     /// Paths whose content changed.
@@ -128,10 +131,13 @@ pub struct CommitRecord {
     pub deleted: Vec<String>,
 }
 
-/// The `head` value: number of the latest commit.
-#[derive(Serialize, Deserialize, Debug)]
+/// The `head` value: number of the latest commit and who made it.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Head {
     pub commit: u64,
+    /// Writer id of the folder that made the latest commit (or created the store).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer: Option<String>,
 }
 
 /// The `meta` value, written once when the store is created.
