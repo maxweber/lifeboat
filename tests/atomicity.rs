@@ -9,14 +9,21 @@
 //! "WAL entries within a single write batch are guaranteed to be written
 //! atomically to the same WAL file"). A WAL file is uploaded as a single
 //! object, so it is either fully there or not there.
+//!
+//! The last tests check lifeboat's own commits: a commit's history entries
+//! go into the same batch (and so the same WAL file) as its `head`.
+
+mod common;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use common::*;
+use lifeboat::{file_log, CommitOptions, Error, Folder, StoreLocation, CHUNK_SIZE};
 use slatedb::config::Settings;
 use slatedb::object_store::memory::InMemory;
 use slatedb::object_store::ObjectStore;
-use slatedb::{Db, WalReader, WriteBatch};
+use slatedb::{Db, DbReader, WalReader, WriteBatch};
 
 const DB: &str = "db/atomic";
 
@@ -173,4 +180,148 @@ fn crash_at_random_moments_is_all_or_nothing() {
         eprintln!("round {round}: {n} of 200 keys visible after the crash");
         assert!(n == 0 || n == 200, "round {round}: {n} of 200 keys visible");
     }
+}
+
+/// The history key of `path` in commit `number`, as lifeboat writes it.
+fn version_key(path: &str, number: u64) -> Vec<u8> {
+    format!("version/{path}\0{:020}", u64::MAX - number).into_bytes()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(bytes))
+}
+
+/// All keys of lifeboat's store "agent" that start with `prefix`.
+async fn stored_keys(store: &Arc<dyn ObjectStore>, prefix: &str) -> Vec<Vec<u8>> {
+    let reader = DbReader::builder("db/agent", store.clone())
+        .build()
+        .await
+        .unwrap();
+    let mut iter = reader.scan_prefix(prefix, ..).await.unwrap();
+    let mut keys = Vec::new();
+    while let Some(kv) = iter.next().await.unwrap() {
+        keys.push(kv.key.to_vec());
+    }
+    reader.close().await.unwrap();
+    keys
+}
+
+/// Everything a lifeboat commit writes (new file contents, the commit
+/// object, its number in the index, the history entries including the one
+/// of a deleted file, and `head`) is in one WAL file, so it becomes visible
+/// together or not at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_commit_and_its_history_share_one_wal_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let location =
+        StoreLocation::from_object_store(store.clone(), "memory://atomic-history", "agent")
+            .unwrap();
+    let work = tmp.path().join("work");
+    write(&work, "a.txt", "a1");
+    write(&work, "c.txt", "c");
+    let (mut folder, _) = Folder::init_at(&work, location).await.unwrap();
+    folder.commit("one", &[]).await.unwrap();
+    write(&work, "a.txt", "a2");
+    write(&work, "b.txt", "b");
+    std::fs::remove_file(work.join("c.txt")).unwrap();
+    folder.commit("two", &[]).await.unwrap();
+    drop(folder);
+
+    let wal = WalReader::new("db/agent", store.clone());
+    let mut file_of_commit_two = None;
+    for file in wal.list(..).await.unwrap() {
+        let mut keys = HashSet::new();
+        let mut rows = file.iterator().await.unwrap();
+        while let Some(row) = rows.next().await.unwrap() {
+            keys.insert(row.key.to_vec());
+        }
+        if keys.contains(&version_key("a.txt", 2)) {
+            assert!(file_of_commit_two.is_none(), "in two WAL files");
+            file_of_commit_two = Some(keys);
+        }
+    }
+    let keys = file_of_commit_two.expect("commit two is in a WAL file");
+    for key in [
+        version_key("a.txt", 2),
+        version_key("b.txt", 2),
+        version_key("c.txt", 2),
+        format!("blob/{}", sha256_hex(b"a2")).into_bytes(),
+        format!("blob/{}", sha256_hex(b"b")).into_bytes(),
+        format!("number/{:020}", u64::MAX - 2).into_bytes(),
+        b"head".to_vec(),
+    ] {
+        assert!(keys.contains(&key), "{}", String::from_utf8_lossy(&key));
+    }
+    let commits = keys.iter().filter(|k| k.starts_with(b"commit/")).count();
+    assert_eq!(commits, 1, "the commit object is in the same file");
+    // Nothing is overwritten except `head`: no key of commit one is
+    // written again.
+    assert!(!keys.contains(&version_key("a.txt", 1)));
+    assert!(!keys.contains(&format!("blob/{}", sha256_hex(b"c")).into_bytes()));
+}
+
+/// A crash after the chunks are uploaded but before the commit's batch is
+/// written leaves neither history entries nor a commit object nor a new
+/// `head`; the retry writes them all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crash_between_upload_and_batch_leaves_no_history() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let location =
+        StoreLocation::from_object_store(store.clone(), "memory://atomic-crash", "agent").unwrap();
+    let work = tmp.path().join("work");
+    write(&work, "a.txt", "a1");
+    let (mut folder, _) = Folder::init_at(&work, location.clone()).await.unwrap();
+    folder.commit("one", &[]).await.unwrap();
+
+    write(&work, "a.txt", "a2");
+    write(&work, "b.txt", "b");
+    write(&work, "video.mp4", noise(CHUNK_SIZE as usize + 1, 1));
+    let failed = folder
+        .commit_with(CommitOptions {
+            message: "two".into(),
+            fail_before_batch: true,
+            ..CommitOptions::default()
+        })
+        .await;
+    assert!(matches!(failed, Err(Error::Injected(_))));
+    drop(folder); // the process "dies"
+
+    assert_eq!(
+        stored_keys(&store, "version/").await,
+        vec![version_key("a.txt", 1)]
+    );
+    assert_eq!(stored_keys(&store, "commit/").await.len(), 1);
+    assert_eq!(stored_keys(&store, "number/").await.len(), 1);
+    assert_eq!(stored_keys(&store, "chunklist/").await.len(), 0);
+    assert_eq!(lifeboat::log(&location, None).await.unwrap()[0].number, 1);
+    assert!(file_log(&location, "b.txt", None)
+        .await
+        .unwrap()
+        .versions
+        .is_empty());
+
+    let mut folder = Folder::open_at(&work, location.clone()).await.unwrap();
+    assert_eq!(
+        folder
+            .commit("two", &[])
+            .await
+            .unwrap()
+            .commit
+            .unwrap()
+            .number,
+        2
+    );
+    assert_eq!(
+        stored_keys(&store, "version/").await,
+        vec![
+            version_key("a.txt", 2),
+            version_key("a.txt", 1),
+            version_key("b.txt", 2),
+            version_key("video.mp4", 2),
+        ]
+    );
+    assert_eq!(stored_keys(&store, "number/").await.len(), 2);
 }

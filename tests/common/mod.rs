@@ -53,6 +53,51 @@ pub fn snapshot(root: &Path) -> BTreeMap<String, Item> {
     out
 }
 
+/// Like [`Item`], with the permission bits and modification time of files.
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub enum FullItem {
+    File {
+        bytes: Vec<u8>,
+        mode: u32,
+        mtime_ns: i64,
+    },
+    Link(String),
+}
+
+/// Reads a folder into a map with full permission bits and modification
+/// times (of files; a link's own time is not restored), skipping
+/// `.lifeboat/`.
+pub fn full_snapshot(root: &Path) -> BTreeMap<String, FullItem> {
+    use std::os::unix::fs::MetadataExt;
+    let mut out = BTreeMap::new();
+    for entry in walkdir::WalkDir::new(root).follow_links(false) {
+        let entry = entry.unwrap();
+        let rel = entry.path().strip_prefix(root).unwrap();
+        let rel_str = rel.to_str().unwrap().to_string();
+        if rel_str.is_empty() || rel_str == ".lifeboat" || rel_str.starts_with(".lifeboat/") {
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(entry.path()).unwrap();
+        if meta.file_type().is_symlink() {
+            let target = std::fs::read_link(entry.path()).unwrap();
+            out.insert(
+                rel_str,
+                FullItem::Link(target.to_str().unwrap().to_string()),
+            );
+        } else if meta.is_file() {
+            out.insert(
+                rel_str,
+                FullItem::File {
+                    bytes: std::fs::read(entry.path()).unwrap(),
+                    mode: meta.permissions().mode() & 0o777,
+                    mtime_ns: meta.mtime() * 1_000_000_000 + meta.mtime_nsec(),
+                },
+            );
+        }
+    }
+    out
+}
+
 /// Reads a JSON file.
 pub fn read_json(path: &Path) -> serde_json::Value {
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
@@ -98,7 +143,31 @@ pub fn chunk_objects(bucket: &Path) -> usize {
     }
 }
 
-/// An in-memory object store that counts uploads to `chunks/`.
+/// Requests an object store received, by type.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Requests {
+    pub puts: usize,
+    pub gets: usize,
+    pub heads: usize,
+    pub lists: usize,
+    pub deletes: usize,
+}
+
+impl std::ops::Sub for Requests {
+    type Output = Requests;
+    fn sub(self, before: Requests) -> Requests {
+        Requests {
+            puts: self.puts - before.puts,
+            gets: self.gets - before.gets,
+            heads: self.heads - before.heads,
+            lists: self.lists - before.lists,
+            deletes: self.deletes - before.deletes,
+        }
+    }
+}
+
+/// An in-memory object store that counts its requests, and uploads to
+/// `chunks/` separately.
 #[derive(Debug)]
 pub struct CountingStore {
     inner: InMemory,
@@ -106,16 +175,44 @@ pub struct CountingStore {
     chunk_heads: AtomicUsize,
     /// This many upcoming chunk downloads fail with a network-like error.
     failing_chunk_gets: AtomicUsize,
+    puts: AtomicUsize,
+    gets: AtomicUsize,
+    heads: AtomicUsize,
+    lists: AtomicUsize,
+    deletes: Arc<AtomicUsize>,
+    get_bytes: AtomicUsize,
 }
 
 impl CountingStore {
+    /// Bytes returned by GETs so far.
+    pub fn get_bytes(&self) -> usize {
+        self.get_bytes.load(Ordering::SeqCst)
+    }
+
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             inner: InMemory::new(),
             chunk_puts: AtomicUsize::new(0),
             chunk_heads: AtomicUsize::new(0),
             failing_chunk_gets: AtomicUsize::new(0),
+            puts: AtomicUsize::new(0),
+            gets: AtomicUsize::new(0),
+            heads: AtomicUsize::new(0),
+            lists: AtomicUsize::new(0),
+            deletes: Arc::new(AtomicUsize::new(0)),
+            get_bytes: AtomicUsize::new(0),
         })
+    }
+
+    /// All requests so far, by type.
+    pub fn requests(&self) -> Requests {
+        Requests {
+            puts: self.puts.load(Ordering::SeqCst),
+            gets: self.gets.load(Ordering::SeqCst),
+            heads: self.heads.load(Ordering::SeqCst),
+            lists: self.lists.load(Ordering::SeqCst),
+            deletes: self.deletes.load(Ordering::SeqCst),
+        }
     }
 
     /// How many objects were written under `chunks/` so far.
@@ -170,6 +267,7 @@ impl ObjectStore for CountingStore {
         payload: PutPayload,
         opts: PutOptions,
     ) -> Result<PutResult> {
+        self.puts.fetch_add(1, Ordering::SeqCst);
         let result = self.inner.put_opts(location, payload, opts).await;
         if result.is_ok() && location.as_ref().starts_with("chunks/") {
             self.chunk_puts.fetch_add(1, Ordering::SeqCst);
@@ -186,11 +284,17 @@ impl ObjectStore for CountingStore {
             !location.as_ref().starts_with("chunks/"),
             "chunks use single puts"
         );
+        self.puts.fetch_add(1, Ordering::SeqCst);
         self.inner.put_multipart_opts(location, opts).await
     }
 
     async fn get_opts(&self, location: &ObjectPath, options: GetOptions) -> Result<GetResult> {
         let chunk = location.as_ref().starts_with("chunks/");
+        if options.head {
+            self.heads.fetch_add(1, Ordering::SeqCst);
+        } else {
+            self.gets.fetch_add(1, Ordering::SeqCst);
+        }
         if options.head && chunk {
             self.chunk_heads.fetch_add(1, Ordering::SeqCst);
         }
@@ -201,21 +305,33 @@ impl ObjectStore for CountingStore {
                 source: "connection reset by peer".into(),
             });
         }
-        self.inner.get_opts(location, options).await
+        let head = options.head;
+        let r = self.inner.get_opts(location, options).await?;
+        if !head {
+            self.get_bytes
+                .fetch_add((r.range.end - r.range.start) as usize, Ordering::SeqCst);
+        }
+        Ok(r)
     }
 
     fn delete_stream(
         &self,
         locations: BoxStream<'static, Result<ObjectPath>>,
     ) -> BoxStream<'static, Result<ObjectPath>> {
-        self.inner.delete_stream(locations)
+        let deletes = self.deletes.clone();
+        let counted = futures::StreamExt::inspect(locations, move |_| {
+            deletes.fetch_add(1, Ordering::SeqCst);
+        });
+        self.inner.delete_stream(Box::pin(counted))
     }
 
     fn list(&self, prefix: Option<&ObjectPath>) -> BoxStream<'static, Result<ObjectMeta>> {
+        self.lists.fetch_add(1, Ordering::SeqCst);
         self.inner.list(prefix)
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&ObjectPath>) -> Result<ListResult> {
+        self.lists.fetch_add(1, Ordering::SeqCst);
         self.inner.list_with_delimiter(prefix).await
     }
 

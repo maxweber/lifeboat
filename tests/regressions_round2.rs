@@ -96,7 +96,7 @@ async fn rolled_back_disk_cannot_undo_later_work() {
 }
 
 /// HIGH 1: a copy whose epoch still matches (copied while nobody had
-/// committed since) is caught by the commit token check instead.
+/// committed since) is caught by the commit hash check instead.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn copy_with_a_current_epoch_is_stale_after_the_other_commits() {
     let tmp = tempfile::tempdir().unwrap();

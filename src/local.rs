@@ -44,8 +44,8 @@ const RACY_WINDOW_NS: i64 = 2_000_000_000;
 pub(crate) struct Config {
     /// The store URL.
     pub store: String,
-    /// A random id for this folder. Every commit records it (in the `head`
-    /// key), so the folder can recognise that the newest commit is its own.
+    /// A random id for this folder. Every commit records it, so `log`
+    /// shows which folder made a commit.
     pub writer_id: String,
     /// The SlateDB writer epoch this folder last held or saw. The next
     /// commit only goes ahead if nobody else opened the store since then.
@@ -55,15 +55,20 @@ pub(crate) struct Config {
     /// command sees this and knows the claim was its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claiming_epoch: Option<u64>,
-    /// The random token of the store's newest commit as this folder last
-    /// knew it (written by this folder, or seen at `restore`/`init`).
+    /// The SHA-256 of the store's newest commit as this folder last knew it
+    /// (written by this folder, or seen at `restore`/`init`). `None` before
+    /// the store's first commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_token: Option<String>,
-    /// Set just before a commit is written: that commit's token. If the
+    pub last_commit: Option<String>,
+    /// Set just before a commit is written: that commit's SHA-256. If the
     /// process dies before the commit returns, the next command can tell
     /// whether the store's newest commit is exactly that one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending_token: Option<String>,
+    pub pending_commit: Option<String>,
+    /// The store's storage format, once lifeboat has checked it (a store
+    /// never changes its format). Without it, the next commit checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_format: Option<u32>,
 }
 
 /// `.lifeboat/state.json`
@@ -71,6 +76,13 @@ pub(crate) struct Config {
 pub(crate) struct LocalState {
     /// The latest commit number this folder knows the store has.
     pub head: u64,
+    /// The SHA-256 of the commit these entries reflect (`None` before the
+    /// first commit). A cache whose commit is neither config.json's
+    /// `last_commit` nor its `pending_commit` is out of date (for example
+    /// an old state.json next to a newer config.json after a live copy)
+    /// and is rebuilt from the store.
+    #[serde(default)]
+    pub commit: Option<String>,
     /// True when the cache was rebuilt from the store (because it was lost
     /// or damaged). Then lifeboat cannot tell a deleted file from one that
     /// was never in this folder, so the next commit refuses to delete
@@ -206,6 +218,47 @@ impl FolderLock {
                 Err(TryLockError::Error(e)) => return Err(e).at(&path),
             }
         }
+    }
+}
+
+/// Name of the folder for temporary files inside `.lifeboat/`.
+const TMP_DIR: &str = "tmp";
+
+/// `<root>/.lifeboat/tmp/`, created and emptied. Only a command that holds
+/// the folder lock uses it, so anything found there was left behind by an
+/// interrupted command. Files written there are never committed (all of
+/// `.lifeboat/` is ignored) and can be renamed into the folder.
+pub(crate) fn fresh_tmp_dir(root: &Path) -> Result<PathBuf> {
+    let dir = ensure_state_dir(root)?.join(TMP_DIR);
+    if std::fs::symlink_metadata(&dir).is_ok() {
+        std::fs::remove_dir_all(&dir).at(&dir)?;
+    }
+    std::fs::create_dir(&dir).at(&dir)?;
+    Ok(dir)
+}
+
+/// Removes the files and folders in `parent` named `<prefix><pid>-…` whose
+/// process is no longer alive: hidden temporary files left behind by a
+/// lifeboat command that was killed.
+pub(crate) fn remove_stale_temps(parent: &Path, prefix: &str) {
+    let Ok(items) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for item in items.flatten() {
+        let file_name = item.file_name();
+        let Some(rest) = file_name.to_str().and_then(|n| n.strip_prefix(prefix)) else {
+            continue;
+        };
+        let pid = rest.split('-').next().unwrap_or("");
+        let alive = !pid.is_empty() && Path::new("/proc").join(pid).exists();
+        if alive {
+            continue;
+        }
+        let path = item.path();
+        let _ = match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&path),
+            _ => std::fs::remove_file(&path),
+        };
     }
 }
 
