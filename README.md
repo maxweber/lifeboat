@@ -378,8 +378,9 @@ lifeboat commit --json -m "event 123" events/0000123.edn
 - Exit code `0`: the event is in object storage. Continue.
 - Exit code `3` (`"kind": "fenced"`): another machine took over this
   agent. Stop this agent process; it must not do more side effects.
-- Exit code `1`: something else failed (for example the network). Retry
-  the commit; it is safe.
+- Exit code `1`: something else failed; the JSON `kind` says what. For
+  network trouble (`object_store`, `db`) simply retry: running a commit
+  again is always safe.
 
 Giving the event file's path makes the commit look at that one file only,
 which is the fastest. A plain `lifeboat commit` saves everything that
