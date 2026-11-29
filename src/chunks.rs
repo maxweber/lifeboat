@@ -146,10 +146,36 @@ async fn read_chunk(file: PathBuf, offset: u64, len: u64) -> Result<Bytes> {
     .expect("chunk reader task panicked")
 }
 
+/// How often a chunk download is tried before restore gives up, and the
+/// wait before the first retry (doubled each time). Each try already
+/// includes the S3 client's own quick retries.
+const DOWNLOAD_ATTEMPTS: u32 = 5;
+const DOWNLOAD_BACKOFF: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Downloads a chunk of `expected_len` bytes and checks that its bytes
-/// match its name. The size is checked before the body is read, so a huge
-/// junk object is never loaded into memory.
+/// match its name, retrying network failures a few times with growing
+/// pauses (about 7.5 s of waiting in total), so one hiccup does not undo a
+/// long restore.
 pub(crate) async fn download(
+    root: &Arc<dyn ObjectStore>,
+    sha256: &str,
+    expected_len: u64,
+) -> Result<Bytes> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        match download_once(root, sha256, expected_len).await {
+            Err(Error::ObjectStore(_)) if attempt < DOWNLOAD_ATTEMPTS => {
+                tokio::time::sleep(DOWNLOAD_BACKOFF * 2u32.pow(attempt - 1)).await;
+            }
+            other => return other,
+        }
+    }
+}
+
+/// One download attempt. The size is checked before the body is read, so a
+/// huge junk object is never loaded into memory.
+async fn download_once(
     root: &Arc<dyn ObjectStore>,
     sha256: &str,
     expected_len: u64,

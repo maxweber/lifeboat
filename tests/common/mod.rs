@@ -104,6 +104,8 @@ pub struct CountingStore {
     inner: InMemory,
     chunk_puts: AtomicUsize,
     chunk_heads: AtomicUsize,
+    /// This many upcoming chunk downloads fail with a network-like error.
+    failing_chunk_gets: AtomicUsize,
 }
 
 impl CountingStore {
@@ -112,12 +114,40 @@ impl CountingStore {
             inner: InMemory::new(),
             chunk_puts: AtomicUsize::new(0),
             chunk_heads: AtomicUsize::new(0),
+            failing_chunk_gets: AtomicUsize::new(0),
         })
     }
 
     /// How many objects were written under `chunks/` so far.
     pub fn chunk_puts(&self) -> usize {
         self.chunk_puts.load(Ordering::SeqCst)
+    }
+
+    /// Makes the next `n` chunk downloads fail like a dropped connection.
+    pub fn fail_next_chunk_gets(&self, n: usize) {
+        self.failing_chunk_gets.store(n, Ordering::SeqCst);
+    }
+
+    /// Uses up one planned failure, if any is left.
+    fn take_failure(&self) -> bool {
+        let mut left = self.failing_chunk_gets.load(Ordering::SeqCst);
+        while left > 0 {
+            match self.failing_chunk_gets.compare_exchange(
+                left,
+                left - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return true,
+                Err(now) => left = now,
+            }
+        }
+        false
+    }
+
+    /// How many planned chunk download failures have not happened yet.
+    pub fn pending_chunk_failures(&self) -> usize {
+        self.failing_chunk_gets.load(Ordering::SeqCst)
     }
 
     /// How many HEAD requests asked about objects under `chunks/`.
@@ -160,8 +190,16 @@ impl ObjectStore for CountingStore {
     }
 
     async fn get_opts(&self, location: &ObjectPath, options: GetOptions) -> Result<GetResult> {
-        if options.head && location.as_ref().starts_with("chunks/") {
+        let chunk = location.as_ref().starts_with("chunks/");
+        if options.head && chunk {
             self.chunk_heads.fetch_add(1, Ordering::SeqCst);
+        }
+        let fail = !options.head && chunk && self.take_failure();
+        if fail {
+            return Err(slatedb::object_store::Error::Generic {
+                store: "CountingStore",
+                source: "connection reset by peer".into(),
+            });
         }
         self.inner.get_opts(location, options).await
     }

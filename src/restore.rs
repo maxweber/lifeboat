@@ -1,10 +1,16 @@
 //! Rebuilding a folder from a store, for example on a new machine after the
 //! old one died.
 //!
-//! Restore is all or nothing: everything is written into a hidden folder
-//! next to the target (`.<name>.lifeboat-restore-…`), `.lifeboat/config.json`
-//! is written last, and only then is the folder renamed into place. A
-//! folder counts as restored only when `.lifeboat/config.json` exists.
+//! Restore is all or nothing, and `.lifeboat/config.json` is always written
+//! last: a folder counts as restored only when that file exists.
+//!
+//! - If the target folder does not exist, everything is written into a
+//!   hidden folder next to it (`.<name>.lifeboat-restore-<pid>-…`), which is
+//!   renamed into place at the end.
+//! - If the target exists and is empty (for example a volume mounted at the
+//!   agent folder, which cannot be renamed), restore writes directly into
+//!   it. A marker file `.lifeboat/restoring` says "restore in progress"; a
+//!   retry recognises a half-done restore by it and clears it first.
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
@@ -18,7 +24,9 @@ use tokio::io::AsyncWriteExt;
 use crate::chunks::{self, PARALLEL_TRANSFERS};
 use crate::error::{Error, IoContext, Result};
 use crate::format::{decode_entry, sha256_hex, Content, FileEntry, Head, CHUNK_SIZE};
-use crate::local::{self, now_ns, ns_to_system_time, Config, Known, LocalState, STATE_DIR};
+use crate::local::{
+    self, now_ns, ns_to_system_time, Config, Known, LocalState, CONFIG_FILE, STATE_DIR,
+};
 use crate::location::StoreLocation;
 use crate::store::{current_epoch, Reader};
 
@@ -50,37 +58,73 @@ pub async fn restore(url: &str, dir: impl AsRef<Path>) -> Result<RestoreReport> 
 /// Like [`restore`], with a store location you built yourself.
 pub async fn restore_at(location: StoreLocation, dir: impl AsRef<Path>) -> Result<RestoreReport> {
     let target = std::path::absolute(dir.as_ref()).at(dir.as_ref())?;
-    ensure_empty(&target)?;
     let parent = target
         .parent()
-        .ok_or_else(|| Error::Invalid("cannot restore into the root folder".into()))?;
+        .ok_or_else(|| Error::Invalid("cannot restore into the root folder".into()))?
+        .to_path_buf();
     let name = target
         .file_name()
         .and_then(|n| n.to_str())
-        .ok_or_else(|| Error::Invalid(format!("{}: unusable folder name", target.display())))?;
+        .ok_or_else(|| Error::Invalid(format!("{}: unusable folder name", target.display())))?
+        .to_string();
+    remove_stale_temp_folders(&parent, &name);
+    let mut report = match target_kind(&target)? {
+        TargetKind::Missing => restore_next_to(&location, &target, &parent, &name).await?,
+        TargetKind::Empty => restore_in_place(&location, &target).await?,
+        TargetKind::HalfRestored => {
+            clear_half_restore(&target)?;
+            restore_in_place(&location, &target).await?
+        }
+    };
+    report.folder = target.display().to_string();
+    Ok(report)
+}
+
+/// Restores into a hidden folder next to `target` and renames it into place.
+async fn restore_next_to(
+    location: &StoreLocation,
+    target: &Path,
+    parent: &Path,
+    name: &str,
+) -> Result<RestoreReport> {
     std::fs::create_dir_all(parent).at(parent)?;
     let temp = parent.join(format!(
-        ".{name}.lifeboat-restore-{}-{}",
+        "{}{}-{}",
+        temp_prefix(name),
         std::process::id(),
         now_ns()
     ));
     std::fs::create_dir(&temp).at(&temp)?;
-
-    let restored = restore_into(&location, &temp).await;
+    let restored = restore_into(location, &temp).await;
     let moved = restored.and_then(|report| {
-        // A rename replaces a missing or empty target in one step.
-        std::fs::rename(&temp, &target).at(&target)?;
+        std::fs::rename(&temp, target).at(target)?;
         local::sync_dir(parent)?;
         Ok(report)
     });
-    match moved {
-        Ok(mut report) => {
-            report.folder = target.display().to_string();
+    if moved.is_err() {
+        // Best effort: the half-written temporary folder is ours alone.
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+    moved
+}
+
+/// Restores directly into the existing, empty `target`.
+async fn restore_in_place(location: &StoreLocation, target: &Path) -> Result<RestoreReport> {
+    let state_dir = target.join(STATE_DIR);
+    std::fs::create_dir_all(&state_dir).at(&state_dir)?;
+    let marker = state_dir.join(RESTORING_MARKER);
+    local::write_durably(&marker, std::process::id().to_string().as_bytes())?;
+    match restore_into(location, target).await {
+        Ok(report) => {
+            // config.json is written: the restore is complete.
+            std::fs::remove_file(&marker).at(&marker)?;
+            local::sync_dir(&state_dir)?;
             Ok(report)
         }
         Err(e) => {
-            // Best effort: the half-written temporary folder is ours alone.
-            let _ = std::fs::remove_dir_all(&temp);
+            // Best effort; if this fails, the marker stays and the next
+            // restore clears the rest.
+            let _ = clear_half_restore(target);
             Err(e)
         }
     }
@@ -321,19 +365,94 @@ fn safe_join(root: &Path, rel: &str) -> Result<PathBuf> {
     Ok(root.join(path))
 }
 
-/// Restore only writes into a missing or empty folder (not a symlink).
-fn ensure_empty(root: &Path) -> Result<()> {
-    match std::fs::symlink_metadata(root) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e).at(root),
-        Ok(meta) if !meta.is_dir() => return Err(Error::TargetNotEmpty(root.to_path_buf())),
+/// Marks a restore in progress inside an existing target folder.
+const RESTORING_MARKER: &str = "restoring";
+
+/// What the restore target looks like.
+enum TargetKind {
+    Missing,
+    /// Empty, or holding nothing but `.lifeboat/lock`.
+    Empty,
+    /// A restore into this folder was interrupted (marker, no config.json).
+    HalfRestored,
+}
+
+/// Restore only writes into a missing or empty folder (not a symlink), or
+/// one it recognises as its own interrupted restore.
+fn target_kind(target: &Path) -> Result<TargetKind> {
+    match std::fs::symlink_metadata(target) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(TargetKind::Missing),
+        Err(e) => return Err(e).at(target),
+        Ok(meta) if !meta.is_dir() => return Err(Error::TargetNotEmpty(target.to_path_buf())),
         Ok(_) => {}
     }
-    let mut items = std::fs::read_dir(root).at(root)?;
-    if items.next().is_some() {
-        return Err(Error::TargetNotEmpty(root.to_path_buf()));
+    let state_dir = target.join(STATE_DIR);
+    if state_dir.join(RESTORING_MARKER).is_file() && !state_dir.join(CONFIG_FILE).exists() {
+        return Ok(TargetKind::HalfRestored);
     }
-    Ok(())
+    let others = std::fs::read_dir(target)
+        .at(target)?
+        .flatten()
+        .any(|e| e.file_name() != STATE_DIR);
+    let state_dir_is_real_dir = std::fs::symlink_metadata(&state_dir)
+        .map(|m| m.is_dir())
+        .unwrap_or(true);
+    if others || !state_dir_is_real_dir || !local::state_dir_is_bare(target) {
+        return Err(Error::TargetNotEmpty(target.to_path_buf()));
+    }
+    Ok(TargetKind::Empty)
+}
+
+/// Removes everything an interrupted in-place restore wrote into `target`,
+/// keeping the folder itself (it may be a mount point). The marker goes
+/// last, so a failure here is still recognised next time.
+fn clear_half_restore(target: &Path) -> Result<()> {
+    let remove = |path: &Path| -> Result<()> {
+        let meta = std::fs::symlink_metadata(path).at(path)?;
+        if meta.is_dir() {
+            std::fs::remove_dir_all(path).at(path)
+        } else {
+            std::fs::remove_file(path).at(path)
+        }
+    };
+    for item in std::fs::read_dir(target).at(target)?.flatten() {
+        if item.file_name() != STATE_DIR {
+            remove(&item.path())?;
+        }
+    }
+    let state_dir = target.join(STATE_DIR);
+    for item in std::fs::read_dir(&state_dir).at(&state_dir)?.flatten() {
+        if item.file_name() != RESTORING_MARKER {
+            remove(&item.path())?;
+        }
+    }
+    remove(&state_dir.join(RESTORING_MARKER))?;
+    std::fs::remove_dir(&state_dir).at(&state_dir)
+}
+
+/// The name prefix of hidden restore folders for the target `name`.
+fn temp_prefix(name: &str) -> String {
+    format!(".{name}.lifeboat-restore-")
+}
+
+/// Removes hidden restore folders left behind by a restore that was killed
+/// (its process id is no longer alive).
+fn remove_stale_temp_folders(parent: &Path, name: &str) {
+    let prefix = temp_prefix(name);
+    let Ok(items) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for item in items.flatten() {
+        let file_name = item.file_name();
+        let Some(rest) = file_name.to_str().and_then(|n| n.strip_prefix(&prefix)) else {
+            continue;
+        };
+        let pid = rest.split('-').next().unwrap_or("");
+        let alive = !pid.is_empty() && Path::new("/proc").join(pid).exists();
+        if !alive {
+            let _ = std::fs::remove_dir_all(item.path());
+        }
+    }
 }
 
 #[cfg(test)]

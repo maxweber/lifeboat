@@ -252,3 +252,158 @@ async fn refused_init_leaves_nothing_behind() {
     restore(url, &fresh).await.unwrap();
     assert_eq!(names(&fresh), vec!["a.txt"]);
 }
+
+/// MEDIUM 2: an existing empty target (for example a mounted volume, which
+/// cannot be replaced by a rename) is restored in place: same folder, no
+/// hidden folder next to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn existing_empty_target_is_restored_in_place() {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let url = "memory://in-place/agent";
+    let work = tmp.path().join("work");
+    write(&work, "a.txt", "a");
+    write(
+        &work,
+        "big.bin",
+        noise(lifeboat::CHUNK_SIZE as usize + 1, 3),
+    );
+    let (mut folder, _) = Folder::init(&work, url).await.unwrap();
+    folder.commit("one", &[]).await.unwrap();
+
+    let parent = tmp.path().join("volumes");
+    let target = parent.join("agent");
+    std::fs::create_dir_all(&target).unwrap();
+    let inode = std::fs::metadata(&target).unwrap().ino();
+    restore(url, &target).await.unwrap();
+    assert_eq!(
+        std::fs::metadata(&target).unwrap().ino(),
+        inode,
+        "same folder"
+    );
+    assert_eq!(snapshot(&target), snapshot(&work));
+    assert!(target.join(".lifeboat/config.json").exists());
+    assert!(!target.join(".lifeboat/restoring").exists());
+    let siblings: Vec<_> = std::fs::read_dir(&parent).unwrap().collect();
+    assert_eq!(siblings.len(), 1);
+    Folder::open(&target).await.unwrap();
+}
+
+/// MEDIUM 2: an in-place restore that was killed half-way (marker present,
+/// no config.json) is cleared and redone by the next restore. A folder
+/// with other content is still refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn half_done_in_place_restore_is_redone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let url = "memory://half-done/agent";
+    let work = tmp.path().join("work");
+    write(&work, "a.txt", "a");
+    let (mut folder, _) = Folder::init(&work, url).await.unwrap();
+    folder.commit("one", &[]).await.unwrap();
+
+    let target = tmp.path().join("target");
+    write(&target, ".lifeboat/restoring", "12345");
+    write(&target, "a.txt", "half writ");
+    write(&target, "junk/left.over", "x");
+    restore(url, &target).await.unwrap();
+    assert_eq!(names(&target), vec!["a.txt"]);
+    assert_eq!(std::fs::read_to_string(target.join("a.txt")).unwrap(), "a");
+
+    let busy = tmp.path().join("busy");
+    write(&busy, "mine.txt", "user data");
+    assert!(matches!(
+        restore(url, &busy).await,
+        Err(Error::TargetNotEmpty(_))
+    ));
+    // A folder holding only `.lifeboat/lock` (left by an old init) counts as empty.
+    let locked = tmp.path().join("locked");
+    write(&locked, ".lifeboat/lock", "");
+    restore(url, &locked).await.unwrap();
+    assert_eq!(names(&locked), vec!["a.txt"]);
+}
+
+/// MEDIUM 2: a real mount point. Runs inside an unprivileged user and mount
+/// namespace with a tmpfs mounted at the target; skipped where that is not
+/// allowed.
+#[test]
+fn restore_onto_a_mount_point() {
+    let usable = std::process::Command::new("unshare")
+        .args(["-rm", "true"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !usable {
+        eprintln!("skipped: unprivileged mount namespaces are not available here");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let bucket = tmp.path().join("bucket");
+    let url = file_url(&bucket, "agent");
+    let work = tmp.path().join("work");
+    write(&work, "a.txt", "a");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let (mut folder, _) = Folder::init(&work, &url).await.unwrap();
+        folder.commit("one", &[]).await.unwrap();
+    });
+    let target = tmp.path().join("mnt");
+    std::fs::create_dir(&target).unwrap();
+    let script = r#"mount -t tmpfs none "$2" && "$1" --json restore "$3" "$2" && test -f "$2/.lifeboat/config.json" && test "$(cat "$2/a.txt")" = a && test -z "$(ls -A "$4" | grep -v '^mnt$' | grep -v '^work$' | grep -v '^bucket$')""#;
+    let out = std::process::Command::new("unshare")
+        .args(["-rm", "sh", "-c", script, "sh"])
+        .arg(env!("CARGO_BIN_EXE_lifeboat"))
+        .arg(&target)
+        .arg(&url)
+        .arg(tmp.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// LOW 3: hidden restore folders left by a killed restore are removed by
+/// the next restore (those of a running restore are left alone).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_hidden_restore_folders_are_removed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let url = "memory://stale-temp/agent";
+    let work = tmp.path().join("work");
+    write(&work, "a.txt", "a");
+    let (mut folder, _) = Folder::init(&work, url).await.unwrap();
+    folder.commit("one", &[]).await.unwrap();
+
+    let parent = tmp.path().join("machine");
+    let dead = parent.join(".agent.lifeboat-restore-999999999-1");
+    let alive = parent.join(format!(".agent.lifeboat-restore-{}-2", std::process::id()));
+    write(&dead, "half.bin", "x");
+    write(&alive, "busy.bin", "x");
+    restore(url, parent.join("agent")).await.unwrap();
+    assert!(!dead.exists(), "stale folder removed");
+    assert!(alive.exists(), "a live restore's folder is kept");
+}
+
+/// LOW 6: a chunk download that fails a few times (dropped connection) is
+/// retried, so the restore still succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chunk_downloads_are_retried() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = CountingStore::new();
+    let location =
+        lifeboat::StoreLocation::from_object_store(store.clone(), "memory://flaky", "agent")
+            .unwrap();
+    let work = tmp.path().join("work");
+    let data = noise(2 * lifeboat::CHUNK_SIZE as usize + 7, 4);
+    write(&work, "video.mp4", &data);
+    let (mut folder, _) = Folder::init_at(&work, location.clone()).await.unwrap();
+    folder.commit("one", &[]).await.unwrap();
+
+    store.fail_next_chunk_gets(3);
+    let restored = tmp.path().join("r");
+    lifeboat::restore_at(location, &restored).await.unwrap();
+    assert_eq!(store.pending_chunk_failures(), 0);
+    assert_eq!(std::fs::read(restored.join("video.mp4")).unwrap(), data);
+}

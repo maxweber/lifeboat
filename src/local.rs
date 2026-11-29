@@ -252,6 +252,14 @@ pub(crate) fn remove_bare_state_dir(root: &Path) {
     }
 }
 
+/// True if `root/.lifeboat` is missing or holds nothing but the lock file.
+pub(crate) fn state_dir_is_bare(root: &Path) -> bool {
+    match std::fs::read_dir(state_dir(root)) {
+        Ok(items) => items.flatten().all(|e| e.file_name() == LOCK_FILE),
+        Err(_) => true,
+    }
+}
+
 /// Finds the working folder that contains `start`: the nearest folder,
 /// going upwards, that has a `.lifeboat/config.json`.
 pub fn find_folder(start: &Path) -> Result<PathBuf> {
