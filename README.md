@@ -167,28 +167,36 @@ with a counter called the **writer epoch**: whenever a writer opens the
 database, the counter goes up by one, and older writers are **fenced
 out**. Their writes fail.
 
-Each folder has its own random **writer id** and remembers the epoch it
-last used (both in `.lifeboat/config.json`). Every commit records the
-folder's writer id. A commit goes ahead only if nobody else opened the
-store since this folder last did. If somebody did, it fails with exit
-code 3:
+Each folder remembers the epoch it last used (in `.lifeboat/config.json`).
+A commit goes ahead only if nobody else opened the store since this
+folder last did. If somebody did, it fails with exit code 3:
 
 > another machine took over this store; this folder can no longer commit to it
 
-Two cases are recognised as "nobody else wrote", so the folder carries on:
+Every commit also carries a new random **commit token** (stored in the
+store's `head`), and the folder remembers the token of the newest commit
+it knows. Two cases are recognised as "nobody else wrote", so the folder
+carries on:
 
 - The folder's own previous run claimed the next epoch but died before
   it could write that down. (It notes the epoch it is about to claim
   *before* opening the store.)
-- The newest commit in the store carries this folder's writer id. Then
-  whoever opened the store since has not committed anything, and taking
-  over loses nothing.
+- The store's newest commit is exactly the one this folder knows: same
+  token at the same commit number (or the token of the commit it was
+  writing when it stopped). Then whoever opened the store since has not
+  committed anything, and taking over loses nothing.
 
 So after machine B restored and committed, a confused machine A can no
-longer write. If machine A comes back *before* machine B has committed
-anything, A may carry on and B then reports "fenced": the first to commit
-wins, and the store never mixes the two. Stop the old machine before you
-restore elsewhere.
+longer write. Until one of them commits, either may take over; the first
+to commit wins, the other is then refused, and the store never mixes the
+two. Stop the old machine before you restore elsewhere.
+
+**Never copy a connected folder** (with `cp -a`, a VM or volume fork, or
+by rolling a disk back to a snapshot). A copy shares the folder's
+identity. lifeboat notices as soon as one copy has committed (the token
+no longer matches) and refuses the other one, but only one copy can
+continue. After a fork or a snapshot rollback, `restore` into a new
+folder instead.
 
 A fenced folder cannot be re-attached in place. To continue from the
 newest commit, restore the store into a new folder (and copy over any
@@ -214,6 +222,10 @@ Two uses:
 - **Hiring:** set up a "golden" agent once, checkpoint it, and clone it
   for every new agent.
 - **Forking:** try something risky on a copy of an agent.
+
+Always copy agents this way: `clone` the store, then `restore` the clone
+into a fresh folder. Never copy the golden agent's folder (or its VM
+disk) itself; see [fencing](#single-writer-and-fencing).
 
 ```sh
 cd /agents/golden && lifeboat checkpoint golden-v1
@@ -248,9 +260,9 @@ keeps its stored version.
 
 Inside the folder, lifeboat keeps a small `.lifeboat/` folder:
 
-- `config.json`: the store URL, the folder's writer id and writer epoch.
-  This is the folder's identity. It is written safely (flushed to disk)
-  and never rebuilt.
+- `config.json`: the store URL, the folder's writer id, its writer epoch
+  and the token of the newest commit it knows. This is the folder's
+  identity. It is written safely (flushed to disk) and never rebuilt.
 - `state.json`: a copy of the last known file entries and the latest
   commit number. It makes `status` and `commit` fast: a file whose size,
   times, inode and permissions did not change is not read again. (A file
@@ -263,8 +275,9 @@ Inside the folder, lifeboat keeps a small `.lifeboat/` folder:
 `.lifeboat/` is never committed. `state.json` is only a cache: if it is
 lost or damaged, lifeboat rebuilds it from the store and reads every file
 once. Because lifeboat then cannot tell a deleted file from one that never
-came to this folder, the next commit refuses to delete stored files unless
-you add `--force`.
+came to this folder, commits refuse to delete stored files until a full
+`lifeboat commit --force` (or a full commit that deletes nothing).
+Commits of single paths keep that protection on.
 
 ## Not a backup
 
@@ -317,7 +330,8 @@ with the keys can always delete or overwrite data.
       file/<path> entries (changed files)             (one object)
       deletions
       commit/<number> record
-      head = <number> + this folder's writer id
+      head = <number> + writer id + new commit token
+    (the token is noted in config.json first)
     wait until it is durable
                     │
  5. Update .lifeboat/state.json, close the store
@@ -340,8 +354,8 @@ to them. So a file entry never points to a chunk that is not there yet.
 ## What happens on restore
 
 ```text
- object store                            hidden folder next to the target
- ────────────                            ────────────────────────────────
+ object store                            new folder (see below)
+ ────────────                            ──────────────────────
  db/<store>  ── scan all file/ entries ──┬──▶  small files: written right away
                                          ├──▶  symlinks: created at the end
                                          └──▶  big files: remembered
@@ -349,13 +363,25 @@ to them. So a file entry never points to a chunk that is not there yet.
                                                 every chunk and file hash checked
                                                 permissions and mtimes set
                                                 .lifeboat/config.json written last
-                                         then: renamed into place in one step
 ```
 
-Restore is all or nothing. It writes into a hidden folder next to the
-target and renames it into place only when everything is there. If it
-fails, the target is left as it was. **A folder counts as restored only
-when `.lifeboat/config.json` exists.**
+Restore is all or nothing, and **a folder counts as restored only when
+`.lifeboat/config.json` exists.**
+
+- If the target folder does not exist, restore writes into a hidden
+  folder next to it (`.<name>.lifeboat-restore-…`) and renames it into
+  place at the end. Hidden folders left by a killed restore are removed
+  by the next restore.
+- If the target exists and is empty (for example a volume mounted at the
+  agent folder, which cannot be renamed), restore writes straight into
+  it, with a marker `.lifeboat/restoring` while it works. If that restore
+  is interrupted, the next restore recognises the marker, clears the
+  half-written files and starts again. (A folder holding only
+  `.lifeboat/lock` counts as empty.)
+
+Each chunk download is tried up to 5 times, with growing pauses, before
+restore gives up. Version 1 cannot resume: a restore that fails starts
+over from the beginning next time.
 
 Restore refuses stored paths that could escape the folder (`..`, absolute
 paths) or that would touch `.lifeboat/`. It creates every file fresh and
@@ -378,8 +404,8 @@ writer.
     not there at all.
   - If it died right after the batch was written but before `commit`
     could report success, the commit *is* there. `lifeboat log` shows it.
-    The next `lifeboat commit` notices that the newest commit is its own
-    and continues normally.
+    The next `lifeboat commit` recognises it by the token it noted before
+    writing, and continues normally.
   - If it died right after claiming the store, the next commit recognises
     its own claim and continues (see [fencing](#single-writer-and-fencing)).
 - **Changes made after the last commit are lost**, because they only
@@ -414,7 +440,7 @@ Inside the database, lifeboat uses these keys:
 | Key | Value |
 |-----|-------|
 | `meta` | format version, chunk size, inline limit (JSON) |
-| `head` | number of the latest commit and the writer id of the folder that made it (JSON) |
+| `head` | number of the latest commit, the writer id of the folder that made it, and that commit's random token (JSON) |
 | `commit/00000000000000000042` | the commit record: number, time, message, writer, added, modified, deleted (JSON) |
 | `file/<path>` | the file entry: `LB1`, one line of JSON, then the inline bytes |
 
@@ -438,10 +464,10 @@ the number of requests small:
 - **Housekeeping runs inside commits.** Every 4th to 8th commit, SlateDB
   merges its small table files (compaction); that commit takes a few
   hundred milliseconds longer and about twice the requests. On commits
-  number 50, 100, 150 and so on, lifeboat also deletes SlateDB files that
-  no longer hold current data. To protect readers that are still busy,
-  files are only deleted after a safety delay of 5 to 15 minutes, so a
-  store always carries the leftovers of its last few minutes of commits.
+  number 50, 100, 150 and so on, lifeboat also runs SlateDB's cleanup,
+  which deletes SlateDB files that no longer hold current data. Such
+  files stay until the next cleanup run, and at least 5 to 15 minutes
+  (SlateDB's safety delay for readers that are still busy).
 
 Speed: with a store on the local disk (`file://`), a commit of a small
 file takes about 25 ms, and about 400 ms when a compaction runs. With S3 or
@@ -467,8 +493,8 @@ lifeboat commit --json -m "event 123" events/0000123.edn
   agent. Stop this agent process; it must not do more side effects.
 - Exit code `1`: something else failed; the JSON `kind` says what. For
   `unavailable` or `object_store` (network trouble) simply retry: a
-  commit gives up after about half a minute instead of hanging, and
-  running it again is always safe.
+  commit gives up instead of hanging (see the timeouts
+  [below](#object-store-settings)), and running it again is always safe.
 
 Giving the event file's path makes the commit look at that one file only,
 which is the fastest. A plain `lifeboat commit` saves everything that
@@ -546,8 +572,10 @@ For `s3://` URLs, lifeboat reads the standard AWS environment variables:
 
 A failed request is retried 3 times within 30 seconds. After that the
 command stops with the error kind `unavailable` (exit code 1) instead of
-waiting forever. Measured: a refused connection fails in under a second,
-an address that never answers in about 20 seconds.
+waiting forever. A refused or unanswered connection fails within about
+30 seconds (measured: under a second for a refused one, about 20 seconds
+for an address that never answers). A server that accepts the request but
+then stalls can take up to the 120-second request timeout.
 
 The service must support conditional writes: "put if absent"
 (`If-None-Match`), which SlateDB needs for fencing, and "replace if
@@ -585,8 +613,9 @@ Smaller limits:
   with a clear message. Run it again.
 - `status` compares with what this folder last knew. It does not ask the
   store, so it works offline.
-- Do not copy a working folder together with its `.lifeboat/` folder: the
-  copy would share the writer id. Use `restore` to make another copy.
+- Never copy a connected folder (see [fencing](#single-writer-and-fencing)).
+  Use `clone` and `restore` to make another copy.
+- Restore cannot resume an interrupted download; it starts over.
 
 ## Building
 
@@ -639,7 +668,7 @@ without blocking.
 | `src/format.rs` | Keys and values in the database. |
 | `src/location.rs`, `src/failfast.rs` | Store URLs, S3 settings, giving up on unreachable stores. |
 | `src/local.rs`, `src/rules.rs`, `src/error.rs` | `.lifeboat/` (config, cache, lock), the ignore list, error messages. |
-| `tests/` | `lifeboat.rs`: the stories; `regressions.rs`: one test per review finding; `atomicity.rs`: SlateDB's all-or-nothing batches; `cli.rs`: the real binary and its JSON. |
+| `tests/` | `lifeboat.rs`: the stories; `regressions.rs`, `regressions_round2.rs`: one test per review finding; `atomicity.rs`: SlateDB's all-or-nothing batches; `cli.rs`: the real binary and its JSON. |
 
 ## License
 
