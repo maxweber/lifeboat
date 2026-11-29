@@ -224,8 +224,13 @@ impl Folder {
     /// so nothing runs (and nothing costs money) between commits.
     pub async fn commit_with(&mut self, options: CommitOptions) -> Result<CommitReport> {
         let only = scan::normalize_paths(&self.root, &options.paths)?;
+        // Whether every commit since our recorded epoch was made by this
+        // folder. Read it before opening, which makes the new epoch ours.
+        let only_we_wrote = self.state.epoch_is_ours;
         let writer = self.open_writer().await?;
-        let result = self.commit_using(&writer, options, only).await;
+        let result = self
+            .commit_using(&writer, options, only, only_we_wrote)
+            .await;
         // Once the commit is durable, a failing close changes nothing: the
         // commit is in the write-ahead log and the next open replays it.
         let _ = writer.close().await;
@@ -244,13 +249,23 @@ impl Folder {
         writer: &Writer,
         options: CommitOptions,
         only: Vec<String>,
+        only_we_wrote: bool,
     ) -> Result<CommitReport> {
         let head = writer.head().await?;
         if head != self.state.head {
-            return Err(Error::StaleFolder {
-                store: head,
-                folder: self.state.head,
-            });
+            if !only_we_wrote {
+                return Err(Error::StaleFolder {
+                    store: head,
+                    folder: self.state.head,
+                });
+            }
+            // An earlier commit of this folder reached the store, but the
+            // process stopped before it updated the local cache. Nobody
+            // else wrote since (the epoch check proved it), so the store is
+            // simply ahead of our cache: rebuild the cache from it.
+            let rebuilt = state_from_store(&self.location).await?;
+            self.state.head = rebuilt.head;
+            self.state.entries = rebuilt.entries;
         }
 
         // Step 1: find the changes.
@@ -350,6 +365,7 @@ impl Folder {
     async fn open_writer(&mut self) -> Result<Writer> {
         let writer = Writer::open(&self.location, Some(self.state.writer_epoch)).await?;
         self.state.writer_epoch = writer.epoch();
+        self.state.epoch_is_ours = true;
         if let Err(e) = local::write_state(&self.root, &self.state) {
             let _ = writer.close().await;
             return Err(e);
@@ -395,6 +411,7 @@ async fn create_store(location: &StoreLocation) -> Result<LocalState> {
     Ok(LocalState {
         head: 0,
         writer_epoch: epoch,
+        epoch_is_ours: true,
         entries: Default::default(),
     })
 }
@@ -422,6 +439,7 @@ pub(crate) async fn state_from_store(location: &StoreLocation) -> Result<LocalSt
         Ok(LocalState {
             head,
             writer_epoch,
+            epoch_is_ours: false,
             entries,
         })
     }

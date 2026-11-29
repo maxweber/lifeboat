@@ -47,6 +47,11 @@ pub(crate) struct LocalState {
     /// commit only goes ahead if nobody else opened the store for writing
     /// since then.
     pub writer_epoch: u64,
+    /// True when this folder itself opened the store with `writer_epoch`
+    /// (false when it only saw that epoch, after `restore` or `init`). Then
+    /// every commit made since that epoch came from this folder.
+    #[serde(default)]
+    pub epoch_is_ours: bool,
     /// The stored file entries, by path.
     pub entries: BTreeMap<String, Known>,
 }

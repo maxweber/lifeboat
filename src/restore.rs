@@ -84,6 +84,7 @@ pub async fn restore_at(location: StoreLocation, dir: impl AsRef<Path>) -> Resul
         &LocalState {
             head,
             writer_epoch,
+            epoch_is_ours: false,
             entries,
         },
     )?;

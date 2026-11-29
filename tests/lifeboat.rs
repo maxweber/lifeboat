@@ -472,3 +472,61 @@ async fn restore_safety_checks() {
         Err(Error::StoreNotFound(_))
     ));
 }
+
+/// If the process dies after a commit is durable but before the local cache
+/// is updated, the next commit notices and carries on. A folder that only
+/// saw the writer epoch (it never wrote with it) refuses instead, because
+/// then the newer commits came from somewhere else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn store_ahead_of_local_cache() {
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().join("work");
+    let state_path = work.join(".lifeboat/state.json");
+    let read_state = || -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap()
+    };
+    let write_state = |v: &serde_json::Value| std::fs::write(&state_path, v.to_string()).unwrap();
+
+    write(&work, "a.txt", "a");
+    let (mut folder, _) = Folder::init(&work, "memory://ahead/agent").await.unwrap();
+    folder.commit("one", &[]).await.unwrap();
+
+    // Commit two lands, but (as if the process died) the cache keeps the
+    // state from before it, except for the epoch claimed when opening.
+    let before = read_state();
+    write(&work, "b.txt", "b");
+    folder.commit("two", &[]).await.unwrap();
+    let mut stale = before.clone();
+    stale["writer_epoch"] = read_state()["writer_epoch"].clone();
+    write_state(&stale);
+
+    let mut folder = Folder::open(&work).await.unwrap();
+    assert_eq!(folder.head(), 1);
+    write(&work, "c.txt", "c");
+    let three = folder.commit("three", &[]).await.unwrap().commit.unwrap();
+    assert_eq!(three.number, 3);
+    assert_eq!(three.added, vec!["c.txt"], "b.txt is already in the store");
+
+    // Same, but the cache says this folder never wrote with that epoch.
+    let before = read_state();
+    write(&work, "d.txt", "d");
+    folder.commit("four", &[]).await.unwrap();
+    let mut stale = before.clone();
+    stale["writer_epoch"] = read_state()["writer_epoch"].clone();
+    stale["epoch_is_ours"] = serde_json::Value::Bool(false);
+    write_state(&stale);
+
+    let mut folder = Folder::open(&work).await.unwrap();
+    write(&work, "e.txt", "e");
+    let err = folder.commit("five", &[]).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::StaleFolder {
+                store: 4,
+                folder: 3
+            }
+        ),
+        "got {err:?}"
+    );
+}
