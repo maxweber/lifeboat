@@ -53,6 +53,51 @@ pub fn snapshot(root: &Path) -> BTreeMap<String, Item> {
     out
 }
 
+/// Like [`Item`], with the permission bits and modification time of files.
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub enum FullItem {
+    File {
+        bytes: Vec<u8>,
+        mode: u32,
+        mtime_ns: i64,
+    },
+    Link(String),
+}
+
+/// Reads a folder into a map with full permission bits and modification
+/// times (of files; a link's own time is not restored), skipping
+/// `.lifeboat/`.
+pub fn full_snapshot(root: &Path) -> BTreeMap<String, FullItem> {
+    use std::os::unix::fs::MetadataExt;
+    let mut out = BTreeMap::new();
+    for entry in walkdir::WalkDir::new(root).follow_links(false) {
+        let entry = entry.unwrap();
+        let rel = entry.path().strip_prefix(root).unwrap();
+        let rel_str = rel.to_str().unwrap().to_string();
+        if rel_str.is_empty() || rel_str == ".lifeboat" || rel_str.starts_with(".lifeboat/") {
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(entry.path()).unwrap();
+        if meta.file_type().is_symlink() {
+            let target = std::fs::read_link(entry.path()).unwrap();
+            out.insert(
+                rel_str,
+                FullItem::Link(target.to_str().unwrap().to_string()),
+            );
+        } else if meta.is_file() {
+            out.insert(
+                rel_str,
+                FullItem::File {
+                    bytes: std::fs::read(entry.path()).unwrap(),
+                    mode: meta.permissions().mode() & 0o777,
+                    mtime_ns: meta.mtime() * 1_000_000_000 + meta.mtime_nsec(),
+                },
+            );
+        }
+    }
+    out
+}
+
 /// Reads a JSON file.
 pub fn read_json(path: &Path) -> serde_json::Value {
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
@@ -135,9 +180,15 @@ pub struct CountingStore {
     heads: AtomicUsize,
     lists: AtomicUsize,
     deletes: Arc<AtomicUsize>,
+    get_bytes: AtomicUsize,
 }
 
 impl CountingStore {
+    /// Bytes returned by GETs so far.
+    pub fn get_bytes(&self) -> usize {
+        self.get_bytes.load(Ordering::SeqCst)
+    }
+
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             inner: InMemory::new(),
@@ -149,6 +200,7 @@ impl CountingStore {
             heads: AtomicUsize::new(0),
             lists: AtomicUsize::new(0),
             deletes: Arc::new(AtomicUsize::new(0)),
+            get_bytes: AtomicUsize::new(0),
         })
     }
 
@@ -253,7 +305,13 @@ impl ObjectStore for CountingStore {
                 source: "connection reset by peer".into(),
             });
         }
-        self.inner.get_opts(location, options).await
+        let head = options.head;
+        let r = self.inner.get_opts(location, options).await?;
+        if !head {
+            self.get_bytes
+                .fetch_add((r.range.end - r.range.start) as usize, Ordering::SeqCst);
+        }
+        Ok(r)
     }
 
     fn delete_stream(
