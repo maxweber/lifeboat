@@ -207,6 +207,7 @@ impl Folder {
         };
         let state = LocalState {
             head,
+            commit: last_commit.clone(),
             ..LocalState::default()
         };
         let config = Config {
@@ -266,11 +267,19 @@ impl Folder {
         config: Config,
         lock: FolderLock,
     ) -> Result<Self> {
+        // A cache that belongs to another commit than the one config.json
+        // knows (an old state.json next to a newer config.json) is as good
+        // as lost.
+        let current = |state: &LocalState| {
+            state.commit == config.last_commit
+                || (config.pending_commit.is_some() && state.commit == config.pending_commit)
+        };
         let state = match local::read_state(&root) {
-            Some(state) => state,
-            None => {
-                // The cache is gone or damaged: rebuild it from the store.
-                // The writer epoch and id stay as they are in config.json.
+            Some(state) if current(&state) => state,
+            _ => {
+                // The cache is gone, damaged or out of date: rebuild it from
+                // the store. The writer epoch and id stay as they are in
+                // config.json.
                 let (state, _, _) = stored_state(&location, true).await?;
                 local::write_state(&root, &state)?;
                 state
@@ -421,6 +430,7 @@ impl Folder {
             // cache is behind.
             let (rebuilt, _, _) = stored_state(&self.location, false).await?;
             self.state.head = rebuilt.head;
+            self.state.commit = rebuilt.commit;
             self.state.entries = rebuilt.entries;
             local::write_state(&self.root, &self.state)?;
             self.config.last_commit = head.clone();
@@ -449,9 +459,23 @@ impl Folder {
             ));
         }
 
-        // Step 4: one atomic, durable write with everything else.
+        // Step 4: one atomic, durable write with everything else. The new
+        // number follows the store's newest commit, never the local cache.
+        let parent_number = match &head {
+            Some(sha) => writer.commit(sha).await?.number,
+            None => 0,
+        };
+        let number = parent_number + 1;
+        if writer.has(&number_key(number)).await? {
+            // The index already has this number although `head` is older:
+            // the store is damaged. Never overwrite an existing commit.
+            return Err(Error::Corrupt(format!(
+                "commit number {number} is already in the store's index, but its newest \
+                 commit is {parent_number}; refusing to write over it"
+            )));
+        }
         let commit = CommitObject {
-            number: self.state.head + 1,
+            number,
             parent: head,
             time: humantime::format_rfc3339_millis(std::time::SystemTime::now()).to_string(),
             message: options.message,
@@ -462,7 +486,6 @@ impl Folder {
             deleted: changes.deleted.clone(),
         };
         let (bytes, sha) = commit.encode();
-        let number = commit.number;
         let mut batch = WriteBatch::new();
         // File contents the store does not have yet. Content is named by
         // its hash, so writing a known one again would change nothing.
@@ -535,6 +558,7 @@ impl Folder {
             self.state.entries.remove(path);
         }
         self.state.head = number;
+        self.state.commit = Some(sha.clone());
         if full_scan && (options.force || changes.deleted.is_empty()) {
             // A full commit that deleted nothing, or was forced: the cache
             // matches the folder again.
@@ -712,7 +736,10 @@ impl Folder {
     /// this folder last made or saw, or the commit it was writing when it
     /// stopped. Every commit carries a new random token, so no two commits
     /// have the same hash: a copied or rolled-back folder fails this test
-    /// as soon as any copy has committed.
+    /// once another copy has made a commit the copy does not know. (A copy
+    /// taken while a commit was being written also knows that commit, as
+    /// its pending one; both copies accept it, and the first to commit
+    /// after it wins.)
     fn newest_commit_is_mine(&self, head: Option<&str>) -> bool {
         let pending =
             self.config.pending_commit.is_some() && head == self.config.pending_commit.as_deref();
@@ -779,7 +806,7 @@ pub(crate) async fn stored_state(
     location: &StoreLocation,
     rebuilt: bool,
 ) -> Result<(LocalState, Option<String>, bool)> {
-    let reader = Reader::open(location).await?;
+    let reader = Reader::open_protected(location).await?;
     let unfinished = reader.unfinished();
     let result = async {
         let (head, number) = reader.head_and_number().await?;
@@ -797,6 +824,7 @@ pub(crate) async fn stored_state(
         }
         let state = LocalState {
             head: number,
+            commit: head.clone(),
             rebuilt,
             entries,
         };

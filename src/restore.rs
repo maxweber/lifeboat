@@ -277,6 +277,7 @@ async fn restore_into(location: &StoreLocation, root: &Path) -> Result<RestoreRe
         root,
         &LocalState {
             head: number,
+            commit: head.clone(),
             rebuilt: false,
             entries,
         },

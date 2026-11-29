@@ -76,6 +76,13 @@ pub(crate) struct Config {
 pub(crate) struct LocalState {
     /// The latest commit number this folder knows the store has.
     pub head: u64,
+    /// The SHA-256 of the commit these entries reflect (`None` before the
+    /// first commit). A cache whose commit is neither config.json's
+    /// `last_commit` nor its `pending_commit` is out of date (for example
+    /// an old state.json next to a newer config.json after a live copy)
+    /// and is rebuilt from the store.
+    #[serde(default)]
+    pub commit: Option<String>,
     /// True when the cache was rebuilt from the store (because it was lost
     /// or damaged). Then lifeboat cannot tell a deleted file from one that
     /// was never in this folder, so the next commit refuses to delete
