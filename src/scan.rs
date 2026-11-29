@@ -76,6 +76,11 @@ pub(crate) fn find_changes(
     };
 
     for scope in &scopes {
+        if goes_through_symlink(root, scope) {
+            // `link/x` where `link` is a symlink: the file belongs to the
+            // link's target, not to this folder. Treat it as not there.
+            continue;
+        }
         let start = root.join(scope);
         let meta = match std::fs::symlink_metadata(&start) {
             Ok(meta) => meta,
@@ -331,6 +336,13 @@ fn read_full(file: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {
     Ok(filled)
 }
 
+/// Does a parent folder of `rel` (inside `root`) turn out to be a symlink?
+fn goes_through_symlink(root: &Path, rel: &str) -> bool {
+    rel.match_indices('/').any(|(i, _)| {
+        std::fs::symlink_metadata(root.join(&rel[..i])).is_ok_and(|m| m.file_type().is_symlink())
+    })
+}
+
 /// Is `path` equal to `scope` or inside it? The empty scope contains everything.
 fn is_within(path: &str, scope: &str) -> bool {
     scope.is_empty()
@@ -400,6 +412,20 @@ pub(crate) fn normalize_paths(root: &Path, paths: &[String]) -> Result<Vec<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paths_through_symlinks_are_detected() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("real")).unwrap();
+        std::fs::write(dir.path().join("real/x"), "x").unwrap();
+        std::os::unix::fs::symlink("real", dir.path().join("link")).unwrap();
+        assert!(goes_through_symlink(dir.path(), "link/x"));
+        assert!(!goes_through_symlink(dir.path(), "real/x"));
+        assert!(!goes_through_symlink(dir.path(), "link"));
+
+        let changes = find_changes(dir.path(), &BTreeMap::new(), &["link/x".to_string()]).unwrap();
+        assert!(changes.added.is_empty());
+    }
 
     #[test]
     fn scope_matching() {

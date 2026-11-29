@@ -231,8 +231,9 @@ impl Folder {
             return Ok(CommitReport::default());
         }
 
-        // Whether every commit since our recorded epoch was made by this
-        // folder. Read it before opening, which makes the new epoch ours.
+        // Step 2: open the store for writing (fails if another machine
+        // took over). First note whether every commit since our recorded
+        // epoch was made by this folder; opening makes the new epoch ours.
         let only_we_wrote = self.state.epoch_is_ours;
         let writer = self.open_writer().await?;
         let result = self
@@ -280,7 +281,7 @@ impl Folder {
             return Ok(CommitReport::default());
         }
 
-        // Step 2: upload new chunks of big files, and wait for all of them.
+        // Step 3: upload new chunks of big files, and wait for all of them.
         let changed = || changes.added.iter().chain(changes.modified.iter());
         let stats = chunks::upload_missing(self.location.root(), chunk_jobs(changed())).await?;
         if options.fail_before_batch {
@@ -289,7 +290,7 @@ impl Folder {
             ));
         }
 
-        // Step 3: one atomic, durable write with everything else.
+        // Step 4: one atomic, durable write with everything else.
         let number = head + 1;
         let record = CommitRecord {
             number,
@@ -313,7 +314,7 @@ impl Folder {
         batch.put(HEAD_KEY, to_json(&Head { commit: number }));
         writer.write_durably(batch).await?;
 
-        // Step 4: update the local cache.
+        // Step 5: update the local cache.
         let mut report = CommitReport {
             committed: true,
             chunks_uploaded: stats.uploaded,

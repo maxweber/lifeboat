@@ -87,12 +87,27 @@ async fn upload_one(root: &Arc<dyn ObjectStore>, job: ChunkJob) -> Result<Option
         Err(slatedb::object_store::Error::NotFound { .. }) => {}
         Err(e) => return Err(e.into()),
     }
-    let data = read_chunk(job.file.clone(), job.offset, job.len).await?;
-    if sha256_hex(&data) != job.sha256 {
-        return Err(Error::Invalid(format!(
+    let changed = || {
+        Error::Invalid(format!(
             "{} changed while it was being committed; run the commit again",
             job.file.display()
-        )));
+        ))
+    };
+    let data = match read_chunk(job.file.clone(), job.offset, job.len).await {
+        Ok(data) => data,
+        // The file got shorter (or vanished) since it was scanned.
+        Err(Error::Io { source, .. })
+            if matches!(
+                source.kind(),
+                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::NotFound
+            ) =>
+        {
+            return Err(changed())
+        }
+        Err(e) => return Err(e),
+    };
+    if sha256_hex(&data) != job.sha256 {
+        return Err(changed());
     }
     let len = data.len() as u64;
     // "Create" means put-if-absent: if another upload won the race, the
