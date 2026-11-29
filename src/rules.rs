@@ -2,8 +2,10 @@
 //!
 //! Patterns use the same syntax as `.gitignore`. They come from two places:
 //! the built-in [`DEFAULT_IGNORES`] and the `.lifeboatignore` file at the top
-//! of the folder. The local state folder `.lifeboat/` is always ignored, even
-//! if a pattern tries to un-ignore it.
+//! of the folder. A local state folder `.lifeboat/` is always ignored, at
+//! any depth (a connected folder nested inside another one keeps its own
+//! identity out of the outer store), even if a pattern tries to un-ignore
+//! it.
 
 use std::path::{Component, Path};
 
@@ -56,7 +58,8 @@ impl IgnoreRules {
     /// Is this path (relative to the folder) ignored? A path is also ignored
     /// when one of its parent folders is.
     pub(crate) fn is_ignored(&self, rel: &Path, is_dir: bool) -> bool {
-        if rel.components().next() == Some(Component::Normal(STATE_DIR.as_ref())) {
+        let state_dir = Component::Normal(STATE_DIR.as_ref());
+        if rel.components().any(|c| c == state_dir) {
             return true;
         }
         if rel.as_os_str().is_empty() {
@@ -84,6 +87,8 @@ mod tests {
         assert!(ignored(".cache/x", false));
         assert!(ignored(".lifeboat", true));
         assert!(ignored(".lifeboat/state.json", false));
+        assert!(ignored("nested/.lifeboat", true));
+        assert!(ignored("nested/.lifeboat/config.json", false));
         assert!(ignored("a.tmp", false));
         assert!(ignored("build/out.bin", false));
         assert!(!ignored("keep.tmp", false));

@@ -81,6 +81,12 @@ pub async fn restore_at(location: StoreLocation, dir: impl AsRef<Path>) -> Resul
             // Look first, so a folder with other content is refused
             // without leaving a lock file in it.
             target_kind(&target)?;
+            // Inside another connected folder, hold that folder's lock too,
+            // so its commits never see a half-restored folder.
+            let _host_lock = match local::find_folder(&parent).ok() {
+                Some(host) => Some(FolderLock::acquire(&host).await?),
+                None => None,
+            };
             // Like every command working in a folder, an in-place restore
             // holds the folder lock for its whole duration. A second
             // restore into the same folder waits here, then looks again:
@@ -521,13 +527,15 @@ async fn finish_file(mut file: tokio::fs::File, path: &Path, entry: &FileEntry) 
 }
 
 /// `root` joined with a stored path, refusing anything that could escape
-/// `root` (absolute paths, `..`) or touch lifeboat's own `.lifeboat/`
-/// folder, in case the store holds bad data.
+/// `root` (absolute paths, `..`) or touch a `.lifeboat/` folder (at any
+/// depth: commits never store one), in case the store holds bad data.
 fn safe_join(root: &Path, rel: &str) -> Result<PathBuf> {
     let path = Path::new(rel);
     let only_names =
         !rel.is_empty() && path.components().all(|c| matches!(c, Component::Normal(_)));
-    let own_folder = path.components().next() == Some(Component::Normal(STATE_DIR.as_ref()));
+    let own_folder = path
+        .components()
+        .any(|c| c == Component::Normal(STATE_DIR.as_ref()));
     if !only_names || own_folder {
         return Err(Error::Corrupt(format!("unsafe path in store: {rel:?}")));
     }
@@ -620,6 +628,8 @@ mod tests {
         assert!(safe_join(root, "/etc/passwd").is_err());
         assert!(safe_join(root, "a/../../x").is_err());
         assert!(safe_join(root, "").is_err());
-        assert!(safe_join(root, "sub/.lifeboat").is_ok());
+        assert!(safe_join(root, "sub/.lifeboat").is_err());
+        assert!(safe_join(root, "sub/.lifeboat/config.json").is_err());
+        assert!(safe_join(root, "sub/.lifeboatx").is_ok());
     }
 }

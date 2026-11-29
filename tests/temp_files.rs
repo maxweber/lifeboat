@@ -109,3 +109,41 @@ async fn restore_copy_into_a_connected_folder() {
     assert_eq!(std::fs::read(work.join("old/notes.md")).unwrap(), b"v1");
     assert!(names(&work.join(".lifeboat/tmp")).is_empty());
 }
+
+/// A restore into an existing empty folder inside a connected folder holds
+/// that folder's lock (its commits wait), and the outer folder never stores
+/// the nested `.lifeboat/`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn in_place_restore_inside_a_connected_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source_url = file_url(&tmp.path().join("bucket"), "source");
+    let source = tmp.path().join("source");
+    write(&source, "notes.md", "from the other agent");
+    let (mut other, _) = Folder::init(&source, &source_url).await.unwrap();
+    other.commit("one", &[]).await.unwrap();
+    drop(other);
+
+    let host_url = file_url(&tmp.path().join("bucket"), "host");
+    let host = tmp.path().join("host");
+    write(&host, "a.txt", "a");
+    let (mut folder, _) = Folder::init(&host, &host_url).await.unwrap();
+    folder.commit("one", &[]).await.unwrap();
+    std::fs::create_dir(host.join("mounted")).unwrap();
+
+    let pending = tokio::spawn({
+        let url = source_url.clone();
+        let target = host.join("mounted");
+        async move { lifeboat::restore(&url, target).await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!pending.is_finished(), "restore waits for the host's lock");
+    drop(folder);
+    pending.await.unwrap().unwrap();
+    assert!(host.join("mounted/.lifeboat/config.json").exists());
+
+    let mut folder = Folder::open(&host).await.unwrap();
+    let commit = folder.commit("two", &[]).await.unwrap().commit.unwrap();
+    assert_eq!(commit.added, vec!["mounted/notes.md"]);
+    let status = folder.status().await.unwrap();
+    assert!(status.is_clean(), "{status:?}");
+}
