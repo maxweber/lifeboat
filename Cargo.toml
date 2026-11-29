@@ -5,6 +5,10 @@ edition = "2021"
 description = "Keeps an AI agent's working folder safe in object storage, built on SlateDB"
 license = "MIT"
 readme = "README.md"
+repository = "https://github.com/maxweber/lifeboat"
+# File locking (std::fs::File::try_lock) needs 1.89; SlateDB uses
+# Duration::from_mins, stable since 1.91. Tested with 1.99.
+rust-version = "1.91"
 keywords = ["slatedb", "backup", "object-store", "s3", "agents"]
 categories = ["command-line-utilities", "filesystem"]
 

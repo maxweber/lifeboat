@@ -675,3 +675,26 @@ async fn inline_bytes_per_commit_are_capped() {
     restore(url, &restored).await.unwrap();
     assert_eq!(snapshot(&restored), snapshot(&work));
 }
+
+/// Probe 8: SlateDB's garbage collection runs on commit number 50. It must
+/// work on a `file://` store and never break the commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn garbage_collection_on_the_fiftieth_commit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let url = file_url(&tmp.path().join("bucket"), "agent");
+    let work = tmp.path().join("work");
+    write(&work, "events/0.edn", "{:e 0}");
+    let (mut folder, _) = Folder::init(&work, &url).await.unwrap();
+    for i in 1..=50 {
+        write(&work, &format!("events/{i}.edn"), format!("{{:e {i}}}"));
+        let event = work
+            .join(format!("events/{i}.edn"))
+            .to_string_lossy()
+            .into_owned();
+        let report = folder.commit("event", &[event]).await.unwrap();
+        assert_eq!(report.commit.unwrap().number, i);
+    }
+    drop(folder);
+    let restored = tmp.path().join("r");
+    assert_eq!(restore(&url, &restored).await.unwrap().files, 50);
+}
