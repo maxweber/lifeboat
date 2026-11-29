@@ -222,7 +222,7 @@ Every read is a walk over the sorted `version/` keys, plus fetching the content 
 commit 3  2026-11-29T10:05:00.000Z  notes: captions; drop draft
   modified  notes.md  45 B  sha256 96a84aab8f7c4d9c437574218225ecc3a6dcf0028658a0afc11b53c6d94d829b
 
-commit 1  2026-11-29T10:00:00.000Z  first notes
+commit 1  2026-11-29T10:00:05.000Z  first notes
   added     notes.md  31 B  sha256 3069ef6c46f260159caafdfd6ddc4d6397ffe2471bceda144f9ca3cbf2b45db0
 ```
 
