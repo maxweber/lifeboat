@@ -1,0 +1,177 @@
+//! Helpers shared by the integration tests.
+#![allow(dead_code)]
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use futures::stream::BoxStream;
+use slatedb::object_store::memory::InMemory;
+use slatedb::object_store::path::Path as ObjectPath;
+use slatedb::object_store::{
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
+};
+
+/// What we compare between two folders: for every path, the bytes (or the
+/// link target) and the exec bit.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Item {
+    File { bytes: Vec<u8>, exec: bool },
+    Link(String),
+}
+
+/// Reads a folder into a map, skipping `.lifeboat/`.
+pub fn snapshot(root: &Path) -> BTreeMap<String, Item> {
+    let mut out = BTreeMap::new();
+    for entry in walkdir::WalkDir::new(root).follow_links(false) {
+        let entry = entry.unwrap();
+        let rel = entry.path().strip_prefix(root).unwrap();
+        let rel_str = rel.to_str().unwrap().to_string();
+        if rel_str.is_empty() || rel_str == ".lifeboat" || rel_str.starts_with(".lifeboat/") {
+            continue;
+        }
+        let ft = entry.file_type();
+        if ft.is_symlink() {
+            let target = std::fs::read_link(entry.path()).unwrap();
+            out.insert(rel_str, Item::Link(target.to_str().unwrap().to_string()));
+        } else if ft.is_file() {
+            let mode = entry.metadata().unwrap().permissions().mode();
+            out.insert(
+                rel_str,
+                Item::File {
+                    bytes: std::fs::read(entry.path()).unwrap(),
+                    exec: mode & 0o111 != 0,
+                },
+            );
+        }
+    }
+    out
+}
+
+/// Writes a file, creating parent folders.
+pub fn write(root: &Path, rel: &str, bytes: impl AsRef<[u8]>) {
+    let path = root.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// Makes a file executable.
+pub fn make_exec(root: &Path, rel: &str) {
+    std::fs::set_permissions(root.join(rel), std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Bytes that do not repeat, so every chunk has a different hash.
+pub fn noise(len: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 24) as u8
+        })
+        .collect()
+}
+
+/// A `file://` URL for a store called `name` under `dir`.
+pub fn file_url(dir: &Path, name: &str) -> String {
+    format!("file://{}/{name}", dir.display())
+}
+
+/// Number of objects under `chunks/` of a `file://` store root.
+pub fn chunk_objects(bucket: &Path) -> usize {
+    match std::fs::read_dir(bucket.join("chunks")) {
+        Ok(items) => items.count(),
+        Err(_) => 0,
+    }
+}
+
+/// An in-memory object store that counts uploads to `chunks/`.
+#[derive(Debug)]
+pub struct CountingStore {
+    inner: InMemory,
+    chunk_puts: AtomicUsize,
+}
+
+impl CountingStore {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: InMemory::new(),
+            chunk_puts: AtomicUsize::new(0),
+        })
+    }
+
+    /// How many objects were written under `chunks/` so far.
+    pub fn chunk_puts(&self) -> usize {
+        self.chunk_puts.load(Ordering::SeqCst)
+    }
+}
+
+impl fmt::Display for CountingStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "CountingStore")
+    }
+}
+
+#[async_trait]
+impl ObjectStore for CountingStore {
+    async fn put_opts(
+        &self,
+        location: &ObjectPath,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> Result<PutResult> {
+        let result = self.inner.put_opts(location, payload, opts).await;
+        if result.is_ok() && location.as_ref().starts_with("chunks/") {
+            self.chunk_puts.fetch_add(1, Ordering::SeqCst);
+        }
+        result
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &ObjectPath,
+        opts: PutMultipartOptions,
+    ) -> Result<Box<dyn MultipartUpload>> {
+        assert!(
+            !location.as_ref().starts_with("chunks/"),
+            "chunks use single puts"
+        );
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(&self, location: &ObjectPath, options: GetOptions) -> Result<GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, Result<ObjectPath>>,
+    ) -> BoxStream<'static, Result<ObjectPath>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&ObjectPath>) -> BoxStream<'static, Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&ObjectPath>) -> Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &ObjectPath,
+        to: &ObjectPath,
+        options: CopyOptions,
+    ) -> Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
