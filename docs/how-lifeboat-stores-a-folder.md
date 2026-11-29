@@ -58,7 +58,7 @@ lifeboat stores it as:
 | --- | --- |
 | `blob/3069ef6c46f260159caafdfd6ddc4d6397ffe2471bceda144f9ca3cbf2b45db0` | `Customer prefers short videos.\n` (31 bytes) |
 
-The key holds no path, no date, no owner. If the agent copies the file to `archive/notes.md`, or later writes the exact same text again, the key already exists and nothing new is stored. Anyone can check a value by hashing it and comparing with the key.
+The key holds no path, no date, no owner. If the agent copies the file to `archive/notes.md`, the key already exists and lifeboat stores nothing new. If the same text comes back after no file in the folder held it anymore, lifeboat writes the key again with the same bytes. That is harmless: the value stays exactly the same. Anyone can check a value by hashing it and comparing with the key.
 
 A big file is different. Its bytes go into chunks, and SlateDB only gets the list of chunks, under `chunklist/<sha256 of the whole file>`. Here is a 20 MiB `footage/raw.mp4`:
 
@@ -109,7 +109,7 @@ The store also has exactly one key that gets overwritten:
 | --- | --- |
 | `head` | `a2ff4e8418e6dd187c1f1f03a35fe9082169c578a2b28cf7a0c6193e88f077ea` |
 
-Those 64 characters pin the entire history. Commit 3's bytes contain commit 2's hash, which pins commit 2's bytes, which contain commit 1's hash. Every commit names the hash of every file content it introduced. Change one byte anywhere, in an old commit, a blob or a chunk, and some hash stops matching. Readers check the hash of every commit they load.
+Those 64 characters pin the entire history. Commit 3's bytes contain commit 2's hash, which pins commit 2's bytes, which contain commit 1's hash. Every commit names the hash of every file content it introduced. Change one byte anywhere, in an old commit, a blob or a chunk, and some hash stops matching. lifeboat checks the hash of every commit, blob and chunk it reads. It does not walk the whole chain on every read, though, and the next section explains what that leaves open.
 
 ![head points at commit 3, each commit points at its parent and at the blobs and chunk lists it introduced; the chunk list points at three chunk objects outside SlateDB](commit-chain.png)
 
@@ -119,7 +119,7 @@ One difference from git: a commit lists only the changes, not the whole folder. 
 
 ## Two indexes, newest first
 
-The indexes answer the two questions people ask most: "what is commit N?" and "what did this path look like?". Both are add-only and both can be rebuilt by walking the chain from `head`, so they add speed, not truth.
+The indexes answer the two questions people ask most: "what is commit N?" and "what did this path look like?". Both are add-only and both can be rebuilt by walking the chain from `head`. But `head` does not pin them. Restore, `cat` and `log` read the indexes as stored and do not check them against the chain. So someone with write access to the bucket could change a `version/` entry and make a restore return an older file, without touching `head`. A future `verify` command could check the indexes against the chain. Until then, write access to the bucket is the line of trust, as the README describes.
 
 `number/<n>` maps a commit number to the commit's hash. `version/<path>␀<n>` describes one path as one commit left it. `␀` stands for the byte zero, which no Unix file name can contain.
 
@@ -212,18 +212,21 @@ Read the `version/` block top to bottom. Every path sits together, newest versio
 
 Every read is a walk over the sorted `version/` keys, plus fetching the content they point at.
 
-**Restore the latest state** (`lifeboat restore s3://agents/lifeboat/agent-42 /agents/42`). lifeboat scans `version/` from the top. For each path it takes the first entry, which is the newest, then seeks past that path's older entries without reading them. Deleted paths are skipped. For our example that yields `events/0000001.edn`, `events/0000002.edn`, `footage/raw.mp4` and the new `notes.md`. Then it fetches the blobs from SlateDB and the chunks from the bucket, writes everything into a temp folder and renames it into place. A restore either finishes completely or leaves nothing behind.
+**Restore the latest state** (`lifeboat restore s3://agents/lifeboat/agent-42 /agents/42`). lifeboat scans `version/` from the top. For each path it takes the first entry, which is the newest, then seeks past that path's older entries without reading them. Deleted paths are skipped. For our example that yields `events/0000001.edn`, `events/0000002.edn`, `footage/raw.mp4` and the new `notes.md`. Then it fetches the blobs from SlateDB and the chunks from the bucket, writes everything into a temp folder and renames it into place. A target that already exists and is empty, such as a mounted volume, cannot be swapped by a rename. There lifeboat writes in place and keeps a marker file until it is done, and the next restore clears a half-done one. Either way a folder only counts as restored once it is complete. Old versions are never fetched on purpose, but small ones sit in the same table blocks as current files, so a restore downloads more as the history grows. The cost section below has numbers.
 
 **Restore an older commit** (`lifeboat restore … /tmp/at-1 --commit 1`). Same walk, but for each path lifeboat seeks to `version/<path>␀<inverted 1>`. Because of the inverted numbers, the first key at or after that spot is the newest version at or before commit 1. That gives `draft.txt` (still alive then), the first event and the old `notes.md`. No video, which came in commit 2. The result is a plain folder without `.lifeboat/`, a copy that is not connected to the store.
 
-**History of one path** (`lifeboat log notes.md`). One prefix scan of `version/notes.md␀`, newest first, stopping after the requested number of entries. Roughly:
+**History of one path** (`lifeboat log notes.md`). One prefix scan of `version/notes.md␀`, newest first, stopping after the requested number of entries. It prints:
 
 ```text
-3  a2ff4e84  notes: captions; drop draft   modified  45 bytes
-1  6cd469bc  first notes                   added     31 bytes
+commit 3  2026-11-29T10:05:00.000Z  notes: captions; drop draft
+  modified  notes.md  45 B  sha256 96a84aab8f7c4d9c437574218225ecc3a6dcf0028658a0afc11b53c6d94d829b
+
+commit 1  2026-11-29T10:00:00.000Z  first notes
+  added     notes.md  31 B  sha256 3069ef6c46f260159caafdfd6ddc4d6397ffe2471bceda144f9ca3cbf2b45db0
 ```
 
-The entries hold no file bytes, so `log -n 1` costs about the same with 10 versions or 200. Measured: 29 vs 32 reads.
+The entries hold no file bytes, so `log -n 1` costs about the same with 10 versions or 200. Measured: 20 to 40 reads either way, most of them for opening the reader.
 
 **One file at one commit** (`lifeboat cat notes.md --commit 1`) prints `Customer prefers short videos.`. This is the undo button. To take back the agent's edit, write that output over `notes.md` and commit. That makes a new commit 4, and commit 3 stays in history.
 
@@ -236,38 +239,47 @@ A chain only stays a chain if one machine writes at a time. Two writers would bo
 lifeboat uses two locks for this. The first is SlateDB's own. Each time a writer opens the database, a counter called the writer epoch goes up, and every older writer is fenced out: its writes fail. The second lives in the folder. `.lifeboat/config.json` remembers the epoch the folder last used and the hash of the newest commit it knows:
 
 ```json
-{"writer":"vm-7-3f9a0c1e5b7d2a46","last_commit":"a2ff4e84…","pending_commit":null, …}
+{
+  "store": "s3://agents/lifeboat/agent-42",
+  "writer_id": "vm-7-3f9a0c1e5b7d2a46",
+  "writer_epoch": 4,
+  "last_commit": "a2ff4e8418e6dd187c1f1f03a35fe9082169c578a2b28cf7a0c6193e88f077ea",
+  "store_format": 2
+}
 ```
 
-Before a commit, lifeboat writes the hash of the commit it is about to make into `pending_commit`. Afterwards it moves it to `last_commit`. A commit may go ahead only if the store's `head` equals one of the two. If `head` equals `pending_commit`, the last commit landed but the machine died before noting it, so the folder catches up and carries on.
+Before a commit, lifeboat writes the hash of the commit it is about to make into `pending_commit`, a field that only exists while a commit is in flight. Afterwards it moves the hash to `last_commit`. A commit may go ahead only if the store's `head` equals one of the two. If `head` equals `pending_commit`, the last commit landed but the machine died before noting it, so the folder catches up and carries on.
 
 In practice:
 
 - **Machine B restores agent 42 and commits.** `head` moves to B's commit. When old machine A wakes up, its `last_commit` no longer matches, and it gets exit code 3, `fenced`.
-- **Someone copies a connected folder,** with `cp -a`, a VM fork or a disk snapshot rollback. Both copies think they own the store. The random token guarantees their next commits get different hashes, even for identical changes. The first copy to commit wins. The other sees a `head` it doesn't know and is refused with `stale_folder`. Nothing gets mixed.
+- **Someone copies a connected folder,** with `cp -a`, a VM fork or a disk snapshot rollback. Both copies think they own the store. The random token guarantees their next commits get different hashes, even for identical changes. The first copy to commit wins. The other sees a `head` it doesn't know and is refused with exit code 3, `fenced`. Nothing gets mixed.
+
+The error `stale_folder` only shows up in a narrow race: a folder restored while another machine was in the middle of a commit knows the right writer epoch, but not that newest commit.
 
 The rule for operators is short. Never copy a connected folder. To move an agent, stop it and restore into a fresh folder elsewhere. To hire from a golden agent, clone its store from a checkpoint and restore the clone.
 
 ## What it costs, and what is missing
 
-A small commit costs about 50 requests whether it carries one file or a thousand, because all small files travel in one write batch. Measured with a counting test store, in memory, so speed against real Tigris is still unmeasured:
+A small commit costs about 65 requests, and one with a thousand small files not many more, because all small files travel in one write batch. Two of the reads are safety checks: the newest commit gives the new commit its number, and lifeboat makes sure that number is still free in the index. Measured with a counting test store, in memory, so speed against real Tigris is still unmeasured:
 
 | What | Measured |
 | --- | --- |
-| One small-file commit | 10 PUT, 31 GET, 9 HEAD, 2 LIST (≈ $0.07 per 1,000 commits at S3 list prices) |
-| 1,000-file commit | 9–22 PUT, 35–85 GET (higher when a compaction runs) |
+| One small-file commit | 10 PUT, 45 GET, 9 HEAD, 2 LIST (≈ $0.08 per 1,000 commits at S3 list prices) |
+| 1,000-file commit | 9–22 PUT, 48–98 GET (higher when a compaction runs) |
 | Upload per commit, 300 commits rewriting a 200 KiB file | 0.5 MB without history; 0.8 MB at first, then 1.0–1.9 MB with history |
-| `log -n 1` on a path with 200 versions | about 32 GET |
+| `log -n 1` on a path with 10 or 200 versions | 20 to 40 GET |
+| Restore of 51 small files, one of them (20 KiB) with 10 or 400 earlier versions | 39 GET, 193 KiB with 10; 160 GET, 1.6 MiB with 400 |
 | Storage for a 200 KiB file rewritten 10,000 times | about 2 GB, ≈ $0.04 per month on Tigris |
 
-The third row is the price of keeping everything. Compaction keeps merging a growing pile of history, so each commit moves more bytes over time, even though the request count stays flat.
+The third row is the price of keeping everything. Compaction keeps merging a growing pile of history, so each commit moves more bytes over time, even though the request count stays flat. Restores pay for history too. Old versions of small files share table blocks with the current files, so a restore downloads old bytes along with the ones it needs, at worst about one block (up to 256 KiB) per small file.
 
 What is not built yet:
 
 - **Prune.** No way to drop versions older than, say, 90 days.
 - **Purge.** No way to really delete a file and its history. A customer's "delete my video" cannot be honored yet. This is the one place where the add-only rule will have to bend, like excision in Datomic.
 - **Chunk garbage collection.** Chunks are never deleted, even when nothing refers to them anymore. Doing it safely means checking every store and checkpoint that shares the root.
-- **Rebuild and verify commands.** The indexes can be rebuilt from the chain, and the chain can be checked against `head`, but there is no command for either yet.
+- **Rebuild and verify commands.** The indexes can be rebuilt from the chain and checked against it, and the chain can be checked against `head`, but there is no command for any of that yet.
 
 ## Next to git and Datomic
 
