@@ -377,7 +377,9 @@ Restore is all or nothing, and **a folder counts as restored only when
   it, with a marker `.lifeboat/restoring` while it works. If that restore
   is interrupted, the next restore recognises the marker, clears the
   half-written files and starts again. (A folder holding only
-  `.lifeboat/lock` counts as empty.)
+  `.lifeboat/lock` counts as empty.) A second restore into the same
+  folder waits for the first (folder lock) and then refuses, because the
+  folder is no longer empty.
 
 Each chunk download is tried up to 5 times, with growing pauses, before
 restore gives up. Version 1 cannot resume: a restore that fails starts

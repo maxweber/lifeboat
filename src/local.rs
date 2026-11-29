@@ -28,7 +28,7 @@ use crate::format::FileEntry;
 pub const STATE_DIR: &str = ".lifeboat";
 pub(crate) const CONFIG_FILE: &str = "config.json";
 const STATE_FILE: &str = "state.json";
-const LOCK_FILE: &str = "lock";
+pub(crate) const LOCK_FILE: &str = "lock";
 
 /// How long a command waits for another lifeboat command in the same folder.
 const LOCK_WAIT: Duration = Duration::from_secs(10 * 60);

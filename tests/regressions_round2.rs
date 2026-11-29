@@ -407,3 +407,59 @@ async fn chunk_downloads_are_retried() {
     assert_eq!(store.pending_chunk_failures(), 0);
     assert_eq!(std::fs::read(restored.join("video.mp4")).unwrap(), data);
 }
+
+/// Round 3: two restores into the same existing folder at the same time.
+/// The second waits for the first (folder lock) and then refuses; it never
+/// wipes a restore that is still running. Never "Ok" with missing files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_in_place_restores_never_lose_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let url = file_url(&tmp.path().join("bucket"), "agent");
+    let work = tmp.path().join("work");
+    for i in 0..20 {
+        write(&work, &format!("notes/{i:02}.md"), format!("note {i}"));
+    }
+    write(
+        &work,
+        "video.mp4",
+        noise(lifeboat::CHUNK_SIZE as usize + 1000, 5),
+    );
+    let (mut folder, _) = Folder::init(&work, &url).await.unwrap();
+    folder.commit("one", &[]).await.unwrap();
+    drop(folder);
+    let expected = snapshot(&work);
+
+    for round in 0..30 {
+        let target = tmp.path().join(format!("target-{round}"));
+        std::fs::create_dir(&target).unwrap();
+        let first = tokio::spawn(restore_owned(url.clone(), target.clone()));
+        let second = tokio::spawn(restore_owned(url.clone(), target.clone()));
+        let results = [first.await.unwrap(), second.await.unwrap()];
+        let oks = results.iter().filter(|r| r.is_ok()).count();
+        assert_eq!(oks, 1, "round {round}: {results:?}");
+        for result in &results {
+            if let Err(e) = result {
+                assert!(
+                    matches!(e, Error::TargetNotEmpty(_) | Error::Busy(_)),
+                    "round {round}: unexpected {e:?}"
+                );
+            }
+        }
+        assert!(
+            target.join(".lifeboat/config.json").exists(),
+            "round {round}"
+        );
+        assert!(
+            !target.join(".lifeboat/restoring").exists(),
+            "round {round}"
+        );
+        assert_eq!(snapshot(&target), expected, "round {round}");
+    }
+}
+
+async fn restore_owned(
+    url: String,
+    target: std::path::PathBuf,
+) -> lifeboat::Result<lifeboat::RestoreReport> {
+    restore(&url, &target).await
+}

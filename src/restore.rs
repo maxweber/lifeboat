@@ -25,7 +25,8 @@ use crate::chunks::{self, PARALLEL_TRANSFERS};
 use crate::error::{Error, IoContext, Result};
 use crate::format::{decode_entry, sha256_hex, Content, FileEntry, Head, CHUNK_SIZE};
 use crate::local::{
-    self, now_ns, ns_to_system_time, Config, Known, LocalState, CONFIG_FILE, STATE_DIR,
+    self, now_ns, ns_to_system_time, Config, FolderLock, Known, LocalState, CONFIG_FILE, LOCK_FILE,
+    STATE_DIR,
 };
 use crate::location::StoreLocation;
 use crate::store::{current_epoch, Reader};
@@ -68,12 +69,33 @@ pub async fn restore_at(location: StoreLocation, dir: impl AsRef<Path>) -> Resul
         .ok_or_else(|| Error::Invalid(format!("{}: unusable folder name", target.display())))?
         .to_string();
     remove_stale_temp_folders(&parent, &name);
-    let mut report = match target_kind(&target)? {
-        TargetKind::Missing => restore_next_to(&location, &target, &parent, &name).await?,
-        TargetKind::Empty => restore_in_place(&location, &target).await?,
-        TargetKind::HalfRestored => {
-            clear_half_restore(&target)?;
-            restore_in_place(&location, &target).await?
+    let mut report = match std::fs::symlink_metadata(&target) {
+        // Two restores racing for a missing target each write their own
+        // hidden folder; the second rename fails because the target then
+        // exists and is not empty, so no lock is needed on this path.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            restore_next_to(&location, &target, &parent, &name).await?
+        }
+        Err(e) => return Err(e).at(&target),
+        Ok(meta) if !meta.is_dir() => return Err(Error::TargetNotEmpty(target.clone())),
+        Ok(_) => {
+            // Look first, so a folder with other content is refused
+            // without leaving a lock file in it.
+            target_kind(&target)?;
+            // Like every command working in a folder, an in-place restore
+            // holds the folder lock for its whole duration. A second
+            // restore into the same folder waits here, then looks again:
+            // it finds the folder restored (and refuses), or truly
+            // half-done (whoever wrote the marker no longer holds the
+            // lock, so it is gone).
+            let _lock = FolderLock::acquire(&target).await?;
+            match target_kind(&target)? {
+                TargetKind::Empty => restore_in_place(&location, &target).await?,
+                TargetKind::HalfRestored => {
+                    clear_half_restore(&target)?;
+                    restore_in_place(&location, &target).await?
+                }
+            }
         }
     };
     report.folder = target.display().to_string();
@@ -116,7 +138,13 @@ async fn restore_in_place(location: &StoreLocation, target: &Path) -> Result<Res
     local::write_durably(&marker, std::process::id().to_string().as_bytes())?;
     match restore_into(location, target).await {
         Ok(report) => {
-            // config.json is written: the restore is complete.
+            // restore_into wrote config.json last: the restore is complete.
+            // Only now is the marker removed. This order is safe: while we
+            // hold the lock nobody looks, and after a crash between the two
+            // steps `target_kind` sees config.json and never treats the
+            // folder as half-done (a marker counts only without config.json).
+            // The other order could leave neither file after a crash, and a
+            // half-written folder would then look like user data.
             std::fs::remove_file(&marker).at(&marker)?;
             local::sync_dir(&state_dir)?;
             Ok(report)
@@ -368,25 +396,22 @@ fn safe_join(root: &Path, rel: &str) -> Result<PathBuf> {
 /// Marks a restore in progress inside an existing target folder.
 const RESTORING_MARKER: &str = "restoring";
 
-/// What the restore target looks like.
+/// What an existing restore target folder looks like.
 enum TargetKind {
-    Missing,
     /// Empty, or holding nothing but `.lifeboat/lock`.
     Empty,
     /// A restore into this folder was interrupted (marker, no config.json).
+    /// Only meaningful while holding the folder lock.
     HalfRestored,
 }
 
-/// Restore only writes into a missing or empty folder (not a symlink), or
-/// one it recognises as its own interrupted restore.
+/// Restore only writes into an empty folder (not a symlink), or one it
+/// recognises as an interrupted restore. Anything else is refused.
 fn target_kind(target: &Path) -> Result<TargetKind> {
-    match std::fs::symlink_metadata(target) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(TargetKind::Missing),
-        Err(e) => return Err(e).at(target),
-        Ok(meta) if !meta.is_dir() => return Err(Error::TargetNotEmpty(target.to_path_buf())),
-        Ok(_) => {}
-    }
     let state_dir = target.join(STATE_DIR);
+    if std::fs::symlink_metadata(&state_dir).is_ok_and(|m| !m.is_dir()) {
+        return Err(Error::TargetNotEmpty(target.to_path_buf()));
+    }
     if state_dir.join(RESTORING_MARKER).is_file() && !state_dir.join(CONFIG_FILE).exists() {
         return Ok(TargetKind::HalfRestored);
     }
@@ -394,18 +419,17 @@ fn target_kind(target: &Path) -> Result<TargetKind> {
         .at(target)?
         .flatten()
         .any(|e| e.file_name() != STATE_DIR);
-    let state_dir_is_real_dir = std::fs::symlink_metadata(&state_dir)
-        .map(|m| m.is_dir())
-        .unwrap_or(true);
-    if others || !state_dir_is_real_dir || !local::state_dir_is_bare(target) {
+    if others || !local::state_dir_is_bare(target) {
         return Err(Error::TargetNotEmpty(target.to_path_buf()));
     }
     Ok(TargetKind::Empty)
 }
 
 /// Removes everything an interrupted in-place restore wrote into `target`,
-/// keeping the folder itself (it may be a mount point). The marker goes
-/// last, so a failure here is still recognised next time.
+/// keeping the folder itself (it may be a mount point) and the lock file
+/// (the caller holds the lock; deleting a held lock file would let a new
+/// command lock a fresh file next to it). The marker goes last, so a
+/// failure here is still recognised next time.
 fn clear_half_restore(target: &Path) -> Result<()> {
     let remove = |path: &Path| -> Result<()> {
         let meta = std::fs::symlink_metadata(path).at(path)?;
@@ -422,12 +446,12 @@ fn clear_half_restore(target: &Path) -> Result<()> {
     }
     let state_dir = target.join(STATE_DIR);
     for item in std::fs::read_dir(&state_dir).at(&state_dir)?.flatten() {
-        if item.file_name() != RESTORING_MARKER {
+        let name = item.file_name();
+        if name != RESTORING_MARKER && name != LOCK_FILE {
             remove(&item.path())?;
         }
     }
-    remove(&state_dir.join(RESTORING_MARKER))?;
-    std::fs::remove_dir(&state_dir).at(&state_dir)
+    remove(&state_dir.join(RESTORING_MARKER))
 }
 
 /// The name prefix of hidden restore folders for the target `name`.
