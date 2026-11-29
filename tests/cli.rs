@@ -175,3 +175,39 @@ fn json_errors_and_exit_codes() {
     assert_eq!(code, 3);
     assert_eq!(err["error"]["kind"], "fenced");
 }
+
+/// HIGH 3: an unreachable object store makes the command fail with exit
+/// code 1 and a clear error, instead of hanging.
+#[test]
+fn unreachable_object_store_fails_fast() {
+    // A port nobody listens on.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let tmp = tempfile::tempdir().unwrap();
+    let started = std::time::Instant::now();
+    let out = Command::new(env!("CARGO_BIN_EXE_lifeboat"))
+        .args(["--json", "init", "s3://bucket/lifeboat/agent"])
+        .current_dir(tmp.path())
+        // Only fake credentials and a local endpoint: never a real cloud.
+        .env_clear()
+        .env("AWS_ACCESS_KEY_ID", "test")
+        .env("AWS_SECRET_ACCESS_KEY", "test")
+        .env("AWS_REGION", "us-east-1")
+        .env("AWS_ENDPOINT_URL", format!("http://127.0.0.1:{port}"))
+        .env("AWS_ALLOW_HTTP", "true")
+        .output()
+        .unwrap();
+    let elapsed = started.elapsed();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let err: Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
+    let kind = err["error"]["kind"].as_str().unwrap();
+    assert!(["unavailable", "object_store"].contains(&kind), "{stdout}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(90),
+        "took {elapsed:?}"
+    );
+}

@@ -15,15 +15,25 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
-use slatedb::object_store::aws::AmazonS3Builder;
+use slatedb::object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
 use slatedb::object_store::local::LocalFileSystem;
 use slatedb::object_store::memory::InMemory;
 use slatedb::object_store::path::Path as ObjectPath;
 use slatedb::object_store::prefix::PrefixStore;
-use slatedb::object_store::ObjectStore;
+use slatedb::object_store::{BackoffConfig, ClientConfigKey, ObjectStore, RetryConfig};
 
 use crate::error::{Error, IoContext, Result};
+use crate::failfast::FailFast;
+
+/// How often the S3 client retries one failed request, and for how long at most.
+const S3_RETRIES: usize = 3;
+const S3_RETRY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Upper limit for one request (an 8 MiB chunk upload must fit in it).
+const S3_REQUEST_TIMEOUT: &str = "120s";
+/// Upper limit for opening a connection.
+const S3_CONNECT_TIMEOUT: &str = "5s";
 
 /// Where a store lives: an object-store root plus the store's name.
 #[derive(Clone, Debug)]
@@ -61,9 +71,7 @@ impl StoreLocation {
                     return Err(bad("missing bucket name"));
                 }
                 let (prefix, name) = split_name(path).map_err(|r| bad(&r))?;
-                let s3 = AmazonS3Builder::from_env()
-                    .with_bucket_name(bucket)
-                    .build()?;
+                let s3 = s3_builder().with_bucket_name(bucket).build()?;
                 Ok(Self::new(
                     url,
                     with_prefix(Arc::new(s3), prefix),
@@ -122,7 +130,7 @@ impl StoreLocation {
     fn new(url: &str, root: Arc<dyn ObjectStore>, root_id: String, name: &str) -> Self {
         Self {
             url: url.to_string(),
-            root,
+            root: FailFast::wrap(root),
             root_id,
             name: name.to_string(),
         }
@@ -152,6 +160,31 @@ impl StoreLocation {
     pub(crate) fn db_path(&self) -> ObjectPath {
         ObjectPath::from(format!("db/{}", self.name))
     }
+}
+
+/// An S3 client configured from the `AWS_*` environment variables, with
+/// bounded retries and timeouts so an unreachable endpoint fails within
+/// about half a minute instead of hanging. `AWS_TIMEOUT` and
+/// `AWS_CONNECT_TIMEOUT` override the timeouts.
+fn s3_builder() -> AmazonS3Builder {
+    let mut builder = AmazonS3Builder::from_env().with_retry(RetryConfig {
+        backoff: BackoffConfig::default(),
+        max_retries: S3_RETRIES,
+        retry_timeout: S3_RETRY_TIMEOUT,
+    });
+    if std::env::var_os("AWS_TIMEOUT").is_none() {
+        builder = builder.with_config(
+            AmazonS3ConfigKey::Client(ClientConfigKey::Timeout),
+            S3_REQUEST_TIMEOUT,
+        );
+    }
+    if std::env::var_os("AWS_CONNECT_TIMEOUT").is_none() {
+        builder = builder.with_config(
+            AmazonS3ConfigKey::Client(ClientConfigKey::ConnectTimeout),
+            S3_CONNECT_TIMEOUT,
+        );
+    }
+    builder
 }
 
 /// Splits `a/b/name` into (`a/b`, `name`) and checks the name.

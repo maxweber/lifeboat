@@ -28,6 +28,7 @@
 
 mod chunks;
 mod error;
+mod failfast;
 mod folder;
 mod format;
 mod local;
