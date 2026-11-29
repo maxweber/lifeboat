@@ -13,7 +13,8 @@ stores everything in object storage.
 - [Quick start](#quick-start)
 - [The disk-failure walkthrough](#the-disk-failure-walkthrough)
 - [Concepts](#concepts)
-- [Not a backup](#not-a-backup)
+- [Every version is kept](#every-version-is-kept)
+- [Undo an agent's bad commit](#undo-an-agents-bad-commit)
 - [Who can change a store](#who-can-change-a-store)
 - [What happens on commit](#what-happens-on-commit)
 - [What happens on restore](#what-happens-on-restore)
@@ -53,6 +54,8 @@ lifeboat init s3://my-bucket/lifeboat/agent-42   # connect this folder to a new 
 lifeboat status                                  # what changed since the last commit?
 lifeboat commit -m "sent the welcome email"      # save it; returns when it is durable
 lifeboat log                                     # list commits, newest first
+lifeboat log notes.md                            # the commits that changed notes.md
+lifeboat cat notes.md --commit 3                 # notes.md as it was at commit 3
 ```
 
 Add `--json` to any command to get machine-readable output.
@@ -119,6 +122,10 @@ storage.
 You can commit everything (`lifeboat commit`) or only some files or
 folders (`lifeboat commit events/0000123.edn`).
 
+The commits are also the folder's history: the store keeps every version
+of every file, so any commit can be looked at again later (see
+[Every version is kept](#every-version-is-kept)).
+
 ### File entry
 
 For every file, the store keeps a **file entry**:
@@ -131,17 +138,23 @@ For every file, the store keeps a **file entry**:
 - and then the content itself: either the bytes ("inline"), or a list of
   chunk hashes, or, for a symbolic link, the link's target.
 
-Empty folders are not stored. Only the latest version of each file is
-kept (see [Not a backup](#not-a-backup)).
+The store keeps each file's entry twice. The **latest entry** is
+replaced by every commit that changes the file. The **history entry**
+belongs to the commit that wrote it and is never replaced. When a commit
+deletes a file, it writes a **tombstone** as the history entry, a tiny
+marker that only says "deleted in this commit". Empty folders are not
+stored.
 
 ### Small files and big files
 
 - **Small files** (up to 256 KiB) are stored *inline*: their bytes go into
   the SlateDB database next to their entry. SlateDB packs many such values
   into one table file (an "SST"), so 1,000 small files do not become 1,000
-  objects or 1,000 requests. One commit carries at most 64 MiB of small
-  files inline; if a commit has more, the rest are stored like big files
-  (as one chunk each), so a single commit never turns into a huge object.
+  objects or 1,000 requests. One commit carries at most 32 MiB of small
+  files inline. The history entries hold the same bytes again, so that
+  makes 64 MiB. If a commit has more, lifeboat stores the rest like big
+  files (one chunk each), so a single commit never turns into a huge
+  object.
 - **Big files** (over 256 KiB) are cut into pieces of 8 MiB, called
   **chunks**. Each chunk is uploaded as its own object, named after the
   SHA-256 of its bytes, for example `chunks/3f2a...e9`. The file entry
@@ -209,10 +222,11 @@ A **checkpoint** gives the current state of a store a name, for example
 moves on.
 
 A **clone** is a new, writable store made from a checkpoint of another
-store. It starts with exactly the files of the checkpoint and then goes
-its own way. A clone copies nothing up front: it shares the source's
-database files and chunks. That is why the source and the clone must have
-the same root (same bucket and prefix).
+store. It starts with exactly the files of the checkpoint, and with their
+history up to the checkpoint, and then goes its own way. A clone copies
+nothing up front: it shares the source's database files and chunks. That
+is why the source and the clone must have the same root (same bucket and
+prefix).
 
 A clone keeps reading the source store's files **forever**. Never delete
 a store that has clones, or its checkpoints.
@@ -260,9 +274,10 @@ keeps its stored version.
 
 Inside the folder, lifeboat keeps a small `.lifeboat/` folder:
 
-- `config.json`: the store URL, the folder's writer id, its writer epoch
-  and the token of the newest commit it knows. This is the folder's
-  identity. It is written safely (flushed to disk) and never rebuilt.
+- `config.json`: the store URL, the folder's writer id, its writer epoch,
+  the token of the newest commit it knows, and the store's storage format
+  once lifeboat has checked it. This is the folder's identity. It is
+  written safely (flushed to disk) and never rebuilt.
 - `state.json`: a copy of the last known file entries and the latest
   commit number. It makes `status` and `commit` fast: a file whose size,
   times, inode and permissions did not change is not read again. (A file
@@ -279,27 +294,67 @@ came to this folder, commits refuse to delete stored files until a full
 `lifeboat commit --force` (or a full commit that deletes nothing).
 Commits of single paths keep that protection on.
 
-## Not a backup
+## Every version is kept
 
-lifeboat keeps the *latest* state of the folder safe. It is not a backup
-history:
+The store keeps every version of every file. The commits are the history:
 
-- A committed delete or overwrite is permanent. If the agent deletes a
-  file and commits, the store forgets that file.
-- `log` shows which paths changed in each commit, but not their old
-  content.
+- **Deletes and overwrites can be undone.** When the agent deletes or
+  rewrites a file and commits, the old version stays in the store. Only
+  the latest entry changes.
+- `lifeboat log <path>` lists the commits that changed one file: when,
+  with which message, and whether the file was added, modified or
+  deleted.
+- `lifeboat cat <path> --commit N` prints a file as it was at commit N.
+- `lifeboat restore <store-url> <dir> --commit N` rebuilds the whole
+  folder as it was at commit N, as a plain copy (see
+  [restoring an older commit](#restoring-an-older-commit)).
 
-To be able to go back, take **checkpoints** now and then (for example
-daily, or before risky work). A checkpoint can be cloned into a new store
-at any time.
+**Nothing is ever really deleted yet.** There is no way to purge a file's
+history or to prune old versions, and unused chunks are never removed
+(see [Limits](#limits-and-non-goals)). So a customer's request "delete my
+video for good" cannot be fulfilled yet: the video stays in the store's
+history until purging comes in a later version.
+
+Every version costs storage; see [Costs](#costs).
+
+Checkpoints are still useful: a checkpoint can be cloned into a new store
+at any time, and the clone carries the whole history from before the
+checkpoint.
+
+## Undo an agent's bad commit
+
+Say the agent broke `notes.md` in commit 8, and commit 7 was still good.
+`lifeboat log notes.md` shows which commits changed the file.
+
+For one file, write the old version over the broken one and commit as
+usual. The undo is a new commit. The history keeps the broken version
+too.
+
+```sh
+cd /agent/work
+lifeboat cat notes.md --commit 7 --output notes.md
+lifeboat commit -m "undo the broken notes from commit 8"
+```
+
+For many files, restore the whole folder as it was at commit 7 into a
+temporary folder, copy back what you need, then commit as usual.
+
+```sh
+lifeboat restore s3://my-bucket/lifeboat/agent-42 /tmp/agent-at-7 --commit 7
+cp -a /tmp/agent-at-7/skills/. /agent/work/skills/
+cd /agent/work && lifeboat commit -m "back to the skills of commit 7"
+```
+
+Never turn the old copy itself into the agent's folder: it is not
+connected to the store, and the store's history has moved on.
 
 ## Who can change a store
 
 Anyone who has the bucket keys can read and change **every store under
-that root**, including the shared chunks. Agents run model-written code
-and may hold those keys, so treat one root as one **trust domain**: use a
-separate root (bucket or prefix with its own keys) per customer
-organisation.
+that root**, including the shared chunks and the history. Agents run
+model-written code and may hold those keys, so treat one root as one
+**trust domain**: use a separate root (bucket or prefix with its own
+keys) per customer organisation.
 
 lifeboat checks what it can: a chunk that exists with the wrong size is
 replaced on commit, and restore verifies the SHA-256 of every chunk and
@@ -328,7 +383,8 @@ with the keys can always delete or overwrite data.
                     │
  4. One SlateDB write batch ───────────────────────▶  db/<store>/wal/…
       file/<path> entries (changed files)             (one object)
-      deletions
+      version/<path> entries (the same, for history)
+      deletions + a tombstone per deleted path
       commit/<number> record
       head = <number> + writer id + new commit token
     (the token is noted in config.json first)
@@ -340,13 +396,16 @@ with the keys can always delete or overwrite data.
 ```
 
 Step 4 is what makes a commit all-or-nothing. SlateDB applies a write
-batch atomically. We checked this in the SlateDB 0.18.1 source code: the
-whole batch is appended to the write-ahead log under one lock, with one
-sequence number, and SlateDB guarantees that "WAL entries within a single
-write batch are written atomically to the same WAL file". A WAL file is
-uploaded as one object, so it is either completely there or not there.
+batch atomically, so the history entries appear together with the commit
+and its `head`, or not at all. We checked this in the SlateDB 0.18.1
+source code: the whole batch is appended to the write-ahead log under one
+lock, with one sequence number, and SlateDB guarantees that "WAL entries
+within a single write batch are written atomically to the same WAL file".
+A WAL file is uploaded as one object, so it is either completely there or
+not there.
 The tests in `tests/atomicity.rs` check this, including crashes at
-different moments.
+different moments, and that a commit's history entries and its `head`
+land in the same write-ahead-log file.
 
 The order matters too: chunks are uploaded *before* the batch that refers
 to them. So a file entry never points to a chunk that is not there yet.
@@ -392,6 +451,32 @@ never writes through a symbolic link.
 Restore only reads: it never changes the store and never fences anybody.
 The first commit in the restored folder is the moment it takes over as the
 writer.
+
+### Restoring an older commit
+
+`lifeboat restore <store-url> <dir> --commit N` rebuilds the folder as it
+was at commit N. The result is a **plain copy**: it has no `.lifeboat/`
+folder and is not connected to the store. A connected copy of an old
+state would be a rolled-back folder, and lifeboat refuses those with the
+error kind `stale_folder`. Use the copy to look at old files or to copy
+them back into the real folder, as shown in
+[undo](#undo-an-agents-bad-commit).
+
+lifeboat reads all history entries in one pass. They are sorted by path,
+and the versions of one path sit next to each other, oldest first. For each path it keeps the newest version from commit N or
+before, and skips the path if that version is a tombstone. Small files
+are written right away, big files are downloaded as above.
+
+The rest is like a normal restore: everything is written into a hidden
+folder next to `<dir>` and renamed into place at the end, so a failed
+restore leaves nothing behind. `<dir>` must not exist yet, or be an
+empty folder that is not a mount point. The same checks apply: no paths that escape
+the folder or touch `.lifeboat/`, files created fresh, links created
+last, every hash checked, chunk downloads retried.
+
+This reads the whole history once, so it takes longer than a normal
+restore when the history is large. Without `--commit`, restore works
+exactly as described above.
 
 ## What is lost if the machine dies mid-commit
 
@@ -441,10 +526,20 @@ Inside the database, lifeboat uses these keys:
 
 | Key | Value |
 |-----|-------|
-| `meta` | format version, chunk size, inline limit (JSON) |
+| `meta` | format version (now 2), chunk size, inline limit (JSON) |
 | `head` | number of the latest commit, the writer id of the folder that made it, and that commit's random token (JSON) |
 | `commit/00000000000000000042` | the commit record: number, time, message, writer, added, modified, deleted (JSON) |
-| `file/<path>` | the file entry: `LB1`, one line of JSON, then the inline bytes |
+| `file/<path>` | the latest file entry: `LB1`, one line of JSON, then the inline bytes |
+| `version/<path>␀00000000000000000042` | the path as commit 42 left it: the same bytes as `file/<path>`, or the tombstone `LBD` plus a newline (4 bytes) if commit 42 deleted it |
+
+In the `version/` keys, `␀` stands for the byte zero. Unix file names
+cannot contain it, so it cleanly ends the path, and it sorts before every
+other byte, so all versions of one path sit together, oldest first. The
+commit number has 20 digits so that numbers sort correctly as text.
+
+lifeboat only opens stores with format 2. A store from an earlier version
+(format 1, which kept only the latest version of each file) is refused
+with the error kind `unsupported_format`; there is no upgrade.
 
 ## Costs
 
@@ -453,10 +548,20 @@ the number of requests small:
 
 - **Many small files do not mean many requests.** Small files travel
   inside the commit's single write batch. We measured (with a counting
-  test store): a commit of one small file and a commit of 1,000 small
-  files both took about 10 writes (PUT), 40 reads (GET) and 2 listings.
+  test store, `tests/requests.rs`): a commit of one small file and a
+  commit of 1,000 small files both took about 10 writes (PUT), 40 reads
+  (about 31 GET and 9 HEAD) and 2 listings. Keeping the history did not
+  change these numbers: the history entries travel in the same batch.
   At S3 list prices that is roughly **$0.07 per 1,000 commits**
   (approximate; storage is extra).
+- **Every version costs storage.** Each commit writes the changed small
+  files twice: as the latest entry and as the history entry. The latest
+  entry is replaced, but history entries add up: storage grows with every
+  version. For example, a 200 KiB file rewritten 10,000 times keeps about
+  2 GB of history, about $0.04 per month on Tigris at $0.02 per GB-month.
+  A new version of a big file adds only its new chunks and a short chunk
+  list. As the history grows, SlateDB's housekeeping (see below) also
+  copies more data now and then.
 - **Big files cost one upload per new 8 MiB chunk.** Chunks that a
   committed file already uses are known and not checked again; other
   chunks cost one cheap existence check (HEAD) first.
@@ -519,8 +624,9 @@ agent.
 lifeboat [--json] init <store-url>
 lifeboat [--json] status
 lifeboat [--json] commit [-m <message>] [--force] [paths...]
-lifeboat [--json] log [--store <store-url>] [-n <limit>]
-lifeboat [--json] restore <store-url> <dir>
+lifeboat [--json] log [--store <store-url>] [-n <limit>] [<path>]
+lifeboat [--json] cat [--store <store-url>] [--commit <N>] [--output <file>] <path>
+lifeboat [--json] restore <store-url> <dir> [--commit <N>]
 lifeboat [--json] checkpoint <name>
 lifeboat [--json] clone <src-url> <dst-url> --checkpoint <name>
 ```
@@ -529,10 +635,27 @@ lifeboat [--json] clone <src-url> <dst-url> --checkpoint <name>
 without files. It refuses a store that already holds files: use `restore`
 for that.
 
-`status`, `commit`, `checkpoint` and `log` work in the current folder or
-any folder below it (like git, lifeboat looks upwards for `.lifeboat/`).
-Paths given to `commit` are relative to the current directory. `--force`
-allows deleting stored files right after the local cache was rebuilt.
+`status`, `commit`, `checkpoint`, `log` and `cat` work in the current
+folder or any folder below it (like git, lifeboat looks upwards for
+`.lifeboat/`). Paths given to `commit`, `log` and `cat` are relative to
+the current directory; with `--store` (no folder needed), paths count
+from the top of the folder. `--force` allows deleting stored files right
+after the local cache was rebuilt.
+
+`log <path>` lists the commits that changed that file, newest first:
+added, modified or deleted, with size and SHA-256.
+
+`cat <path>` prints the file as it was at commit N (default: the latest
+commit) to standard output, or writes it to `--output <file>`. The output
+file is replaced all at once when it is complete and checked, and gets
+the stored permission bits. For a symbolic link, `cat` prints the link's
+target; with `--output` it creates the link. With `--json`, `--output` is
+required (standard output carries the JSON). A path that was deleted or
+did not exist yet at commit N fails with the kind `file_not_found`; a
+commit the store does not have fails with `commit_not_found`.
+
+`restore --commit N` writes a plain copy of commit N, without
+`.lifeboat/` (see [restoring an older commit](#restoring-an-older-commit)).
 
 `--json` output, one line each:
 
@@ -548,7 +671,11 @@ commit:     {"committed":true,
              "chunks_uploaded":0,"chunks_reused":0,"bytes_uploaded":0,"skipped":[]}
             (nothing to commit: "committed":false, "commit":null)
 log:        {"commits":[{"number":4,"time":"…","message":"…","writer":"…","added":[…],"modified":[…],"deleted":[…]}, …]}
+log <path>: {"path":"notes.md","versions":[{"number":4,"time":"…","message":"…","change":"deleted","size":null,"sha256":null},
+                                           {"number":2,"time":"…","message":"…","change":"modified","size":512,"sha256":"…"}, …]}
+cat:        {"path":"notes.md","commit":3,"changed_in":2,"size":512,"sha256":"…","symlink":false,"output":"/agent/work/notes.md"}
 restore:    {"store":"…","folder":"…","commit":4,"files":12,"bytes":2147483648,"chunks_downloaded":256}
+            (restore --commit N: the same fields; "commit" is N)
 checkpoint: {"name":"golden-v1","id":"<uuid>","commit":4}
 clone:      {"source":"…","destination":"…","checkpoint":"golden-v1","commit":4}
 error:      {"error":{"kind":"fenced","message":"another machine took over this store; …"}}
@@ -559,7 +686,8 @@ took over the store. Error kinds: `fenced`, `busy`, `unavailable`,
 `object_store`, `not_a_folder`, `store_not_found`, `store_exists`,
 `store_not_empty`, `already_connected`, `deletions_need_force`, `bad_url`,
 `stale_folder`, `target_not_empty`, `checkpoint_exists`,
-`checkpoint_not_found`, `invalid`, `corrupt`, `io`, `db`.
+`checkpoint_not_found`, `unsupported_format`, `commit_not_found`,
+`file_not_found`, `invalid`, `corrupt`, `io`, `db`.
 
 ### Object store settings
 
@@ -590,9 +718,10 @@ What lifeboat does not do in version 1, on purpose:
 
 - **No branches, merges, diffs, staging area or network protocol.** One
   folder, one store, one line of commits.
-- **No restoring of older commits.** A restore always gives the latest
-  commit. Use checkpoints and clones to keep older states (see
-  [Not a backup](#not-a-backup)).
+- **No prune and no purge.** Every version of every file stays forever.
+  There is no way yet to drop old versions, called pruning, or to remove
+  a file with its whole history, called purging. So nothing is ever
+  really deleted. Both come later.
 - **No garbage collection of chunks.** Chunks are never deleted, even when
   no file uses them anymore (for example the old last chunk of an appended
   video, or chunks of a failed commit). Deleting a chunk is only safe when
@@ -663,14 +792,15 @@ without blocking.
 |------|--------------|
 | `src/main.rs` | The `lifeboat` command: arguments in, text or JSON out. |
 | `src/folder.rs` | `init`, `status`, `commit`, `checkpoint`; the commit steps and the writer claim live here. |
-| `src/restore.rs` | Rebuilding a folder from a store. |
+| `src/restore.rs` | Rebuilding a folder from a store (latest commit, or an older one as a plain copy). |
+| `src/history.rs` | `log <path>` and `cat`: reading older versions of a file. |
 | `src/scan.rs` | Finding what changed in the folder. |
 | `src/chunks.rs` | Uploading and downloading big-file chunks. |
 | `src/store.rs` | Everything that talks to SlateDB. |
 | `src/format.rs` | Keys and values in the database. |
 | `src/location.rs`, `src/failfast.rs` | Store URLs, S3 settings, giving up on unreachable stores. |
 | `src/local.rs`, `src/rules.rs`, `src/error.rs` | `.lifeboat/` (config, cache, lock), the ignore list, error messages. |
-| `tests/` | `lifeboat.rs`: the stories; `regressions.rs`, `regressions_round2.rs`: one test per review finding; `atomicity.rs`: SlateDB's all-or-nothing batches; `cli.rs`: the real binary and its JSON. |
+| `tests/` | `lifeboat.rs`: the stories; `history.rs`: every version kept, `log <path>`, `cat`, `restore --commit`, clones, storage format; `regressions.rs`, `regressions_round2.rs`: one test per review finding; `atomicity.rs`: SlateDB's all-or-nothing batches; `cli.rs`: the real binary and its JSON; `requests.rs`: requests per commit. |
 
 ## License
 
