@@ -352,9 +352,16 @@ the number of requests small:
 - **Housekeeping runs inside commits.** Every 4th to 8th commit, SlateDB
   merges its small table files (compaction); that commit takes a few
   hundred milliseconds longer and about twice the requests. Every 50th
-  commit also deletes SlateDB files that are no longer needed (older than
-  5 minutes).
+  commit also deletes SlateDB files that no longer hold current data. To
+  protect readers that are still busy, files are only deleted after a
+  safety delay of 5 to 15 minutes, so a store always carries the leftovers
+  of its last few minutes of commits.
 - **Nothing to commit costs nothing:** the store is not even opened.
+
+Speed: with a store on the local disk (`file://`), a commit of a small
+file takes about 25 ms, and about 400 ms when a compaction runs. With S3 or
+Tigris each request travels over the network, so expect a few hundred
+milliseconds per commit (not measured yet).
 
 ## How nchat uses it
 
