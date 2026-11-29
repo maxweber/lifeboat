@@ -16,8 +16,10 @@
           version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
           src = pkgs.lib.cleanSource ./.;
           cargoLock.lockFile = ./Cargo.lock;
-          # aws-lc-sys (TLS for S3) compiles C code during the build.
-          nativeBuildInputs = [ pkgs.cmake pkgs.perl ];
+          # TLS for S3 uses AWS-LC. nixpkgs builds Rust packages against the
+          # system copy (AWS_LC_SYS_USE_SYSTEM=1), so provide it.
+          nativeBuildInputs = [ pkgs.pkg-config ];
+          buildInputs = [ pkgs.aws-lc ];
           # The tests run with `cargo test` and in CI; skipping them here keeps
           # image builds fast.
           doCheck = false;
