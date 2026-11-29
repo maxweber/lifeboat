@@ -146,9 +146,12 @@ history. Each commit object holds the hashes of its files' contents and
 the hash of its parent. If anyone changed one byte of an old file or an
 old commit, its hash would no longer match, and neither would every
 commit after it, up to the head. So if you note the head somewhere else
-(for example in the agent's own log), you can always tell whether the
-history is still exactly what it was. This is the same idea as git,
-without directory trees. A commit lists only what changed.
+(for example in the agent's own log), the commits and contents can later
+be checked against it by walking the chain (there is no command for
+that yet). Everyday reads do not walk the chain: they go through two
+indexes that are not covered by the head (see
+[Who can change a store](#who-can-change-a-store)). This is the same idea
+as git, without directory trees. A commit lists only what changed.
 
 ### File entry
 
@@ -230,10 +233,15 @@ two. Stop the old machine before you restore elsewhere.
 
 **Never copy a connected folder** (with `cp -a`, a VM or volume fork, or
 by rolling a disk back to a snapshot). A copy shares the folder's
-identity. lifeboat notices as soon as one copy has committed (the head is
-no longer the commit the other copy knows) and refuses the other one, but
-only one copy can continue. After a fork or a snapshot rollback,
-`restore` into a new folder instead.
+identity. Once one copy commits, the other is refused with exit code 3,
+`fenced`: the head is a commit it does not know. Only one copy can
+continue. (A copy taken in the middle of a commit also knows that
+commit; then the first copy to commit after it wins.) After a fork or a
+snapshot rollback, `restore` into a new folder instead.
+
+The error kind `stale_folder` only shows up in a narrow race: a folder
+that was restored while another machine was in the middle of a commit
+knows the right writer epoch but not that newest commit.
 
 A fenced folder cannot be re-attached in place. To continue from the
 newest commit, restore the store into a new folder (and copy over any
@@ -279,7 +287,11 @@ would only cost money. lifeboat never stores:
 - `node_modules/` and `.cache/` (anywhere in the folder), built in;
 - anything matched by the patterns in the file `.lifeboatignore` at the top
   of the folder (same syntax as `.gitignore`, including `!` exceptions);
-- the local state folder `.lifeboat/`, always.
+- lifeboat's own hidden temporary files, `.*.lifeboat-cat-*` and
+  `.*.lifeboat-restore-*` (anywhere), built in; normally they live in
+  `.lifeboat/tmp/`, but a leftover must never be committed;
+- every `.lifeboat/` folder, always, also a nested one (so a connected
+  folder inside another one keeps its identity out of the outer store).
 
 The `.lifeboatignore` file itself is stored, so a restore brings the rules
 back. A file that is already stored and later becomes ignored is removed
@@ -314,9 +326,11 @@ Inside the folder, lifeboat keeps a small `.lifeboat/` folder:
   ends up inside this folder, so a commit never stores a half-written
   one. Whatever an interrupted command left there is removed by the next.
 
-`.lifeboat/` is never committed. `state.json` is only a cache: if it is
-lost or damaged, lifeboat rebuilds it from the store and reads every file
-once. Because lifeboat then cannot tell a deleted file from one that never
+`.lifeboat/` is never committed. `state.json` is only a cache. It names
+the commit it reflects; if that is not the commit `config.json` knows
+(for example an old `state.json` next to a newer `config.json` after a
+live copy or a restored backup), or if the file is lost or damaged,
+lifeboat rebuilds it from the store and reads every file once. Because lifeboat then cannot tell a deleted file from one that never
 came to this folder, commits refuse to delete stored files until a full
 `lifeboat commit --force` (or a full commit that deletes nothing).
 Commits of single paths keep that protection on.
@@ -353,7 +367,8 @@ index entries: `number/…` (which commit has which number) and
 `version/<path>…` (how one path looked after that commit, newest first).
 Both follow from the chain alone. Walking from the head through the
 parents gives exactly the same entries, so they could always be rebuilt
-(there is no rebuild command yet).
+(there is no rebuild command yet). Restore, `cat` and `log` read them as
+stored and do not check them against the chain.
 
 Checkpoints are still useful: a checkpoint can be cloned into a new store
 at any time, and the clone carries the whole history from before the
@@ -401,12 +416,18 @@ model-written code and may hold those keys, so treat one root as one
 **trust domain**: use a separate root (bucket or prefix with its own
 keys) per customer organisation.
 
-lifeboat checks what it can: a chunk that exists with the wrong size is
-replaced on commit, and restore verifies the SHA-256 of every commit
-object, chunk and small file, so tampering is detected, not silently
-restored. But a writer with the keys can always delete data, or write a
-new chain and point `head` at it. Only a head noted outside the bucket
-shows that.
+lifeboat checks what it can, without paying for a full check on every
+read. A chunk that exists with the wrong size is replaced on commit.
+Restore and `cat` check the SHA-256 of every chunk and small file they
+read, and of each commit object they load, so damaged or swapped
+content is refused. But they find files through the `version/` and
+`number/` indexes and trust those as stored. Someone with write access
+to the bucket can change an index entry so that a restore returns an
+older or different file, without changing `head`. They can also delete
+data, or write a new chain and point `head` at it. The head and the
+commit hashes pin the chain itself: a head noted outside the bucket
+shows any change to the commits. A future `verify` command could check
+the indexes against the chain; there is none yet.
 
 ## What happens on commit
 
@@ -442,6 +463,12 @@ shows that.
                     │
     commit returns ✔
 ```
+
+The new commit's number is the number of the store's newest commit plus
+one, read from `commit/<head>`, never from the local cache. If the index
+already has an entry `number/<that number>`, the store is damaged, and
+the commit stops with the error kind `corrupt` instead of writing over
+it.
 
 Step 4 is what makes a commit all-or-nothing. SlateDB applies a write
 batch atomically, so the new contents, the commit object and the index
@@ -521,8 +548,8 @@ by key, each read protected by the current checkpoint.
 `lifeboat restore <store-url> <dir> --commit N` rebuilds the folder as it
 was at commit N. The result is a **plain copy**: it has no `.lifeboat/`
 folder and is not connected to the store. A connected copy of an old
-state would be a rolled-back folder, and lifeboat refuses those with the
-error kind `stale_folder`. Use the copy to look at old files or to copy
+state would be a rolled-back folder, which lifeboat refuses with
+`fenced` as soon as the real folder has committed again. Use the copy to look at old files or to copy
 them back into the real folder, as shown in
 [undo](#undo-an-agents-bad-commit).
 
@@ -649,13 +676,16 @@ the number of requests small:
 - **Many small files do not mean many requests.** Small files travel
   inside the commit's single write batch. We measured with a counting
   test store (`tests/requests.rs`, in memory, so no network). A commit
-  of one small file took 10 writes (PUT), 40 reads (31 GET and 9 HEAD)
-  and 2 listings, the same as before the history was kept. Six commits
+  of one small file took (median of 24) 10 writes (PUT), 54 reads (45 GET
+  and 9 HEAD) and 2 listings. Without history it was 10 PUT, 31 GET and
+  9 HEAD. The difference is two safety reads: the newest commit (about
+  2 GET), which gives the new commit its number, and a check that this
+  number is still free in the index (from 0 up to about 16 GET, more the
+  more table files have piled up since the last compaction). Six commits
   that each changed 1,000 small files took between 9 and 22 PUT and
-  between 35 and 85 GET; the higher numbers are commits during which a
-  compaction ran (see below). The version without history showed the
-  same range. At S3 list prices a small commit costs roughly **$0.07 per
-  1,000 commits** (approximate; storage is extra).
+  between 48 and 98 GET; the higher numbers are commits during which a
+  compaction ran (see below). At S3 list prices a small commit costs
+  roughly **$0.08 per 1,000 commits** (approximate; storage is extra).
 - **Every version costs storage.** Each distinct file content is stored
   once, however many files or versions share it. But every new version
   adds its content, and nothing is removed: storage grows with every
@@ -675,13 +705,19 @@ the number of requests small:
   and 1.9 MB for commits 51 to 300 (by then 60 MB of history). Downloads
   grew the same way. A commit that triggers a large merge also takes
   longer.
-- **Restore, `log` and `cat` read only what they need.** The `version/`
-  entries are small, so finding the files of a commit reads no old
-  contents. Small files are then read from the database; many of them
-  share one table block, so restoring 1,024 tiny files took 68 GET
-  (without history: 263). These commands also add and remove their
-  reader checkpoint (2 writes). `log -n 1 <path>` took about 30 GET,
-  whether the file had 10 or 200 versions.
+- **Restores read more as the history grows.** The `version/` entries
+  are small, so finding the files of a commit reads no old contents. But
+  small files are read from table blocks, and old versions of small files
+  sit in the same blocks as the current ones. So a restore downloads old
+  contents along with the ones it needs; in the worst case about one
+  table block (up to 256 KiB) per restored small file. Measured: a
+  restore of 51 small files took 39 GET and 193 KiB when one of them
+  (20 KiB) had 10 earlier versions, and 160 GET and 1.6 MiB when it had
+  400. Without any history, many tiny files share a block: restoring
+  1,024 tiny files took about 70 GET (the version without history: 263).
+  These commands also add and remove their reader checkpoint (2 writes).
+  `log -n 1 <path>` took 20 to 40 GET, whether the file had 10 or 200
+  versions; most of that opens the reader.
 - **Big files cost one upload per new 8 MiB chunk.** Chunks that a
   committed file already uses are known and not checked again; other
   chunks cost one cheap existence check (HEAD) first.
@@ -933,7 +969,7 @@ without blocking.
 | `src/format.rs` | Keys and values in the database. |
 | `src/location.rs`, `src/failfast.rs` | Store URLs, S3 settings, giving up on unreachable stores. |
 | `src/local.rs`, `src/rules.rs`, `src/error.rs` | `.lifeboat/` (config, cache, lock), the ignore list, error messages. |
-| `tests/` | `lifeboat.rs`: the stories; `history.rs`: every version kept, `log <path>`, `cat`, `restore --commit`, clones, storage format; `chain.rs`: the commit chain, add-only writes, indexes, `log` cost; `temp_files.rs`: no half-written temporary files; `regressions.rs`, `regressions_round2.rs`: one test per review finding; `atomicity.rs`: SlateDB's all-or-nothing batches; `cli.rs`: the real binary and its JSON; `requests.rs`: requests per commit and per restore. |
+| `tests/` | `lifeboat.rs`: the stories; `history.rs`: every version kept, `log <path>`, `cat`, `restore --commit`, clones, storage format; `chain.rs`: the commit chain, add-only writes, indexes, `log` cost; `temp_files.rs`: no half-written temporary files; `model.rs`: random histories checked against restore, `cat` and `log`; `regressions.rs`, `regressions_round2.rs`, `regressions_round3.rs`: one test per review finding; `atomicity.rs`: SlateDB's all-or-nothing batches; `cli.rs`: the real binary and its JSON; `requests.rs`: requests per commit and per restore. |
 
 ## License
 
