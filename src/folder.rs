@@ -351,7 +351,12 @@ impl Folder {
 
         // Step 3: upload new chunks of big files, and wait for all of them.
         let changed = || changes.added.iter().chain(changes.modified.iter());
-        let stats = chunks::upload_missing(self.location.root(), chunk_jobs(changed())).await?;
+        let stats = chunks::upload_missing(
+            self.location.root(),
+            chunk_jobs(changed()),
+            &self.known_chunks(),
+        )
+        .await?;
         if options.fail_before_batch {
             return Err(Error::Injected(
                 "after uploading chunks, before writing the commit",
@@ -437,6 +442,17 @@ impl Folder {
         let info = result?;
         closed?;
         Ok(info)
+    }
+
+    /// Chunks referenced by committed file entries: they are in the store.
+    fn known_chunks(&self) -> std::collections::HashSet<String> {
+        let mut known = std::collections::HashSet::new();
+        for k in self.state.entries.values() {
+            if let Content::Chunks { chunks, .. } = &k.entry.content {
+                known.extend(chunks.iter().cloned());
+            }
+        }
+        known
     }
 
     /// After a cache rebuild, deleting stored files needs `force`.

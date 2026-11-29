@@ -463,3 +463,101 @@ async fn restore_keeps_permission_bits() {
     assert_eq!(mode("shared.txt"), 0o644);
     assert_eq!(mode("run.sh"), 0o750);
 }
+
+/// MEDIUM 6: an object planted at `chunks/<sha>` with the wrong size is not
+/// trusted: the commit replaces it, and restore gets the right bytes. A
+/// same-size fake cannot be spotted by a HEAD request, but restore checks
+/// every chunk's hash and refuses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn planted_chunks_are_not_trusted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bucket = tmp.path().join("bucket");
+    let url = file_url(&bucket, "agent");
+    let work = tmp.path().join("work");
+    // 300 KiB: one chunk, whose name is the hash of the whole file.
+    let data = noise(300 * 1024, 11);
+    let sha = lifeboat_sha(&data);
+    write(
+        &bucket,
+        &format!("chunks/{sha}"),
+        "junk planted by someone else",
+    );
+    write(&work, "video.mp4", &data);
+    let (mut folder, _) = Folder::init(&work, &url).await.unwrap();
+    let report = folder.commit("one", &[]).await.unwrap();
+    assert_eq!(report.chunks_uploaded, 1, "the junk object was replaced");
+    let restored = tmp.path().join("r1");
+    restore(&url, &restored).await.unwrap();
+    assert_eq!(std::fs::read(restored.join("video.mp4")).unwrap(), data);
+
+    // Same-size junk for a second file: the commit cannot tell, restore can.
+    let other = noise(300 * 1024, 12);
+    let other_sha = lifeboat_sha(&other);
+    write(
+        &bucket,
+        &format!("chunks/{other_sha}"),
+        noise(300 * 1024, 13),
+    );
+    write(&work, "other.mp4", &other);
+    let report = folder.commit("two", &[]).await.unwrap();
+    assert_eq!(report.chunks_uploaded, 0);
+    let err = restore(&url, tmp.path().join("r2")).await.unwrap_err();
+    assert!(matches!(err, Error::Corrupt(_)), "got {err:?}");
+}
+
+/// LOW: a damaged entry claiming one enormous chunk is refused before any
+/// chunk is read into memory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_chunk_entries_are_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bucket = tmp.path().join("bucket");
+    let url = file_url(&bucket, "agent");
+    let work = tmp.path().join("work");
+    write(&work, "a.txt", "a");
+    let (mut folder, _) = Folder::init(&work, &url).await.unwrap();
+    folder.commit("one", &[]).await.unwrap();
+    drop(folder);
+    let huge: u64 = 1 << 40;
+    let entry = serde_json::json!({
+        "path": "huge.bin", "size": huge, "exec": false, "mtime_ns": 0,
+        "sha256": "00", "kind": "chunks", "chunk_size": huge, "chunks": ["00"]
+    });
+    plant_entry(&bucket, "file/huge.bin", entry).await;
+    let err = restore(&url, tmp.path().join("r")).await.unwrap_err();
+    assert!(
+        err.to_string().contains("chunk list does not fit"),
+        "got {err}"
+    );
+}
+
+/// LOW: chunks of a changed big file that are already committed are not
+/// checked again with a HEAD request; only the new chunk is uploaded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn committed_chunks_are_remembered() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = CountingStore::new();
+    let location =
+        lifeboat::StoreLocation::from_object_store(store.clone(), "memory://remember", "agent")
+            .unwrap();
+    let work = tmp.path().join("work");
+    let mut data = noise(2 * lifeboat::CHUNK_SIZE as usize + 100, 21);
+    write(&work, "video.mp4", &data);
+    let (mut folder, _) = Folder::init_at(&work, location).await.unwrap();
+    folder.commit("one", &[]).await.unwrap();
+    let heads_before = store.chunk_heads();
+    data.extend(noise(1000, 22));
+    write(&work, "video.mp4", &data);
+    let two = folder.commit("two", &[]).await.unwrap();
+    assert_eq!(two.chunks_uploaded, 1);
+    assert_eq!(two.chunks_reused, 2);
+    assert_eq!(
+        store.chunk_heads() - heads_before,
+        1,
+        "only the new chunk was checked"
+    );
+}
+
+fn lifeboat_sha(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(bytes))
+}

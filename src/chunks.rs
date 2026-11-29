@@ -47,16 +47,23 @@ pub(crate) struct UploadStats {
 }
 
 /// Uploads every chunk that is not in the store yet, a few at a time, and
-/// waits until all are done. Chunks already present are skipped.
+/// waits until all are done.
+///
+/// Chunks in `known` are skipped without asking the store: they belong to
+/// committed file entries, so they were uploaded before. Every other chunk
+/// is checked with one HEAD request first.
 pub(crate) async fn upload_missing(
     root: &Arc<dyn ObjectStore>,
     jobs: Vec<ChunkJob>,
+    known: &HashSet<String>,
 ) -> Result<UploadStats> {
     let mut planned = HashSet::new();
     let mut unique = Vec::new();
     let mut stats = UploadStats::default();
     for job in jobs {
-        if planned.insert(job.sha256.clone()) {
+        if known.contains(&job.sha256) {
+            stats.reused += 1;
+        } else if planned.insert(job.sha256.clone()) {
             unique.push(job);
         } else {
             stats.reused += 1;
@@ -82,8 +89,12 @@ pub(crate) async fn upload_missing(
 /// when the chunk was already there.
 async fn upload_one(root: &Arc<dyn ObjectStore>, job: ChunkJob) -> Result<Option<u64>> {
     let path = chunk_path(&job.sha256);
+    // An object with the right name but the wrong size is junk (for
+    // example planted by someone with the bucket keys): replace it.
+    let mut mode = PutMode::Create;
     match root.head(&path).await {
-        Ok(_) => return Ok(None),
+        Ok(meta) if meta.size == job.len => return Ok(None),
+        Ok(_) => mode = PutMode::Overwrite,
         Err(slatedb::object_store::Error::NotFound { .. }) => {}
         Err(e) => return Err(e.into()),
     }
@@ -113,7 +124,7 @@ async fn upload_one(root: &Arc<dyn ObjectStore>, job: ChunkJob) -> Result<Option
     // "Create" means put-if-absent: if another upload won the race, the
     // object already holds exactly these bytes, which is fine.
     let options = PutOptions {
-        mode: PutMode::Create,
+        mode,
         ..PutOptions::default()
     };
     match root.put_opts(&path, PutPayload::from(data), options).await {
@@ -135,16 +146,29 @@ async fn read_chunk(file: PathBuf, offset: u64, len: u64) -> Result<Bytes> {
     .expect("chunk reader task panicked")
 }
 
-/// Downloads a chunk and checks that its bytes match its name.
-pub(crate) async fn download(root: &Arc<dyn ObjectStore>, sha256: &str) -> Result<Bytes> {
+/// Downloads a chunk of `expected_len` bytes and checks that its bytes
+/// match its name. The size is checked before the body is read, so a huge
+/// junk object is never loaded into memory.
+pub(crate) async fn download(
+    root: &Arc<dyn ObjectStore>,
+    sha256: &str,
+    expected_len: u64,
+) -> Result<Bytes> {
     let path = chunk_path(sha256);
-    let bytes = match root.get(&path).await {
-        Ok(result) => result.bytes().await?,
+    let result = match root.get(&path).await {
+        Ok(result) => result,
         Err(slatedb::object_store::Error::NotFound { .. }) => {
             return Err(Error::Corrupt(format!("chunk {sha256} is missing")))
         }
         Err(e) => return Err(e.into()),
     };
+    if result.meta.size != expected_len {
+        return Err(Error::Corrupt(format!(
+            "chunk {sha256} has {} bytes, expected {expected_len}",
+            result.meta.size
+        )));
+    }
+    let bytes = result.bytes().await?;
     if sha256_hex(&bytes) != sha256 {
         return Err(Error::Corrupt(format!(
             "chunk {sha256} does not match its hash"

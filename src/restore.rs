@@ -17,7 +17,7 @@ use tokio::io::AsyncWriteExt;
 
 use crate::chunks::{self, PARALLEL_TRANSFERS};
 use crate::error::{Error, IoContext, Result};
-use crate::format::{decode_entry, sha256_hex, Content, FileEntry};
+use crate::format::{decode_entry, sha256_hex, Content, FileEntry, CHUNK_SIZE};
 use crate::local::{self, now_ns, ns_to_system_time, Config, Known, LocalState, STATE_DIR};
 use crate::location::StoreLocation;
 use crate::store::{current_epoch, Reader};
@@ -189,9 +189,12 @@ async fn write_big_files(
 ) -> Result<usize> {
     let mut jobs = Vec::new();
     for (file_index, entry) in files.iter().enumerate() {
-        if let Content::Chunks { chunks, .. } = &entry.content {
+        if let Content::Chunks { chunk_size, chunks } = &entry.content {
+            check_chunk_list(entry, *chunk_size, chunks.len())?;
             for (chunk_index, sha256) in chunks.iter().enumerate() {
-                jobs.push((file_index, chunk_index, sha256.clone()));
+                let start = chunk_index as u64 * chunk_size;
+                let len = (*chunk_size).min(entry.size - start);
+                jobs.push((file_index, chunk_index, sha256.clone(), len));
             }
         }
     }
@@ -200,10 +203,10 @@ async fn write_big_files(
     // `buffered` downloads up to PARALLEL_TRANSFERS chunks at once but hands
     // them to us in the original order, so each file is written front to back.
     let mut downloads = futures::stream::iter(jobs)
-        .map(|(file_index, chunk_index, sha256)| {
+        .map(|(file_index, chunk_index, sha256, len)| {
             let store = store.clone();
             async move {
-                let bytes = chunks::download(&store, &sha256).await?;
+                let bytes = chunks::download(&store, &sha256, len).await?;
                 Ok::<_, Error>((file_index, chunk_index, bytes))
             }
         })
@@ -235,6 +238,22 @@ async fn write_big_files(
         }
     }
     Ok(count)
+}
+
+/// A chunk list must fit the file size, and chunks may not be bigger than
+/// lifeboat's chunk size, so a damaged entry cannot make us load a huge
+/// object into memory.
+fn check_chunk_list(entry: &FileEntry, chunk_size: u64, count: usize) -> Result<()> {
+    let fits = chunk_size > 0
+        && chunk_size <= CHUNK_SIZE
+        && entry.size.div_ceil(chunk_size) == count as u64;
+    if !fits {
+        return Err(Error::Corrupt(format!(
+            "{}: chunk list does not fit the file size",
+            entry.path
+        )));
+    }
+    Ok(())
 }
 
 /// The permission bits to restore: the stored ones, or (for entries written

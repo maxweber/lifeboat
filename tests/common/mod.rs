@@ -103,6 +103,7 @@ pub fn chunk_objects(bucket: &Path) -> usize {
 pub struct CountingStore {
     inner: InMemory,
     chunk_puts: AtomicUsize,
+    chunk_heads: AtomicUsize,
 }
 
 impl CountingStore {
@@ -110,12 +111,18 @@ impl CountingStore {
         Arc::new(Self {
             inner: InMemory::new(),
             chunk_puts: AtomicUsize::new(0),
+            chunk_heads: AtomicUsize::new(0),
         })
     }
 
     /// How many objects were written under `chunks/` so far.
     pub fn chunk_puts(&self) -> usize {
         self.chunk_puts.load(Ordering::SeqCst)
+    }
+
+    /// How many HEAD requests asked about objects under `chunks/`.
+    pub fn chunk_heads(&self) -> usize {
+        self.chunk_heads.load(Ordering::SeqCst)
     }
 }
 
@@ -153,6 +160,9 @@ impl ObjectStore for CountingStore {
     }
 
     async fn get_opts(&self, location: &ObjectPath, options: GetOptions) -> Result<GetResult> {
+        if options.head && location.as_ref().starts_with("chunks/") {
+            self.chunk_heads.fetch_add(1, Ordering::SeqCst);
+        }
         self.inner.get_opts(location, options).await
     }
 
