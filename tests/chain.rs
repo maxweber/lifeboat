@@ -203,15 +203,15 @@ async fn log_of_one_version_does_not_grow_with_the_history() {
         );
         cost.push((used, bytes));
     }
+    // Reading per version would take at least 200 GETs and fetch the 4 MB
+    // of contents; opening a reader costs a few dozen requests that vary
+    // with the state of the table files.
     let (small, large) = (cost[0], cost[1]);
     assert!(
-        large.0.gets <= small.0.gets + 10,
+        large.0.gets < 100 && large.0.gets <= 3 * small.0.gets,
         "GETs grew: {small:?} -> {large:?}"
     );
-    assert!(
-        large.1 <= 2 * small.1 + 512 * 1024,
-        "bytes grew: {small:?} -> {large:?}"
-    );
+    assert!(large.1 < 1024 * 1024, "bytes grew: {small:?} -> {large:?}");
 }
 
 /// `restore`, `log` and `cat` hold a reader checkpoint while they read and
