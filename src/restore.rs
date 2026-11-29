@@ -106,9 +106,16 @@ async fn restore_into(location: &StoreLocation, root: &Path) -> Result<RestoreRe
             std::os::unix::fs::symlink(target, &path).at(&path)?;
         }
     }
+    // Remember how each restored file looks on this disk now, so the first
+    // `status` does not need to read them all again.
     let started_ns = now_ns();
     for known in entries.values_mut() {
+        let path = safe_join(root, &known.entry.path)?;
+        let meta = std::fs::symlink_metadata(&path).at(&path)?;
         known.verified_ns = started_ns;
+        known.ctime_ns = local::ctime_ns(&meta);
+        known.ino = std::os::unix::fs::MetadataExt::ino(&meta);
+        known.entry.mtime_ns = local::mtime_ns(&meta);
     }
 
     let report = RestoreReport {
@@ -174,6 +181,8 @@ async fn write_small_files(reader: &Reader, root: &Path) -> Result<Scanned> {
         let known = Known {
             entry,
             verified_ns: 0,
+            ctime_ns: 0,
+            ino: 0,
         };
         entries.insert(known.entry.path.clone(), known);
     }

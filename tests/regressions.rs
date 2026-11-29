@@ -561,3 +561,117 @@ fn lifeboat_sha(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     hex::encode(Sha256::digest(bytes))
 }
+
+/// MEDIUM 7: one unreadable or oddly named file never blocks saving the
+/// rest, and a stored file that becomes unreadable keeps its stored version.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_odd_file_never_blocks_a_commit() {
+    use std::os::unix::ffi::OsStrExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().join("work");
+    write(&work, "a.txt", "a");
+    write(
+        &work,
+        "private/notes.md",
+        "stored before it became unreadable",
+    );
+    let url = "memory://odd-files/agent";
+    let (mut folder, _) = Folder::init(&work, url).await.unwrap();
+    folder.commit("one", &[]).await.unwrap();
+
+    write(&work, "events/1.edn", "{:e 1}");
+    let bad_name = work.join(std::ffi::OsStr::from_bytes(b"caf\xe9.txt"));
+    std::fs::write(&bad_name, "latin-1 name").unwrap();
+    write(&work, "secret", "s");
+    let lock = |p: &std::path::Path, mode| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    lock(&work.join("secret"), 0o000);
+    lock(&work.join("private"), 0o000);
+
+    let status = folder.status().await;
+    let commit = folder.commit("two", &[]).await;
+    lock(&work.join("secret"), 0o600);
+    lock(&work.join("private"), 0o755);
+    let status = status.unwrap();
+    let commit = commit.unwrap();
+    let record = commit.commit.unwrap();
+    assert_eq!(record.added, vec!["events/1.edn"]);
+    assert!(
+        record.deleted.is_empty(),
+        "unreadable files are not deleted"
+    );
+    let skipped: Vec<&str> = commit
+        .skipped
+        .iter()
+        .map(|s| s.path_lossy.as_str())
+        .collect();
+    assert_eq!(skipped, vec!["caf\u{fffd}.txt", "private", "secret"]);
+    assert_eq!(status.skipped.len(), 3);
+
+    let restored = tmp.path().join("r");
+    restore(url, &restored).await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(restored.join("private/notes.md")).unwrap(),
+        "stored before it became unreadable"
+    );
+}
+
+/// MEDIUM 8: same size, new content, old modification time put back (as
+/// `cp -p`, `touch -r` or `tar` do): the change time and inode reveal it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rewrite_with_restored_mtime_is_noticed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().join("work");
+    let url = "memory://mtime-restored/agent";
+    write(&work, "f.txt", "AAAA");
+    let old = SystemTime::now() - Duration::from_secs(3600);
+    set_mtime(&work.join("f.txt"), old);
+    let (mut folder, _) = Folder::init(&work, url).await.unwrap();
+    folder.commit("one", &[]).await.unwrap();
+    // A later scan, long after the change: nothing is racy any more.
+    assert!(folder.status().await.unwrap().is_clean());
+
+    std::fs::write(work.join("f.txt"), "BBBB").unwrap();
+    set_mtime(&work.join("f.txt"), old);
+    assert_eq!(folder.status().await.unwrap().modified, vec!["f.txt"]);
+    assert!(folder.commit("two", &[]).await.unwrap().committed);
+    let restored = tmp.path().join("r");
+    restore(url, &restored).await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(restored.join("f.txt")).unwrap(),
+        "BBBB"
+    );
+
+    // Replacing the file by another one with the same size and times
+    // (a rename) is noticed through the inode.
+    write(&work, "g.tmp", "CCCC");
+    set_mtime(&work.join("g.tmp"), old);
+    std::fs::rename(work.join("g.tmp"), work.join("f.txt")).unwrap();
+    assert_eq!(folder.status().await.unwrap().modified, vec!["f.txt"]);
+}
+
+/// LOW: one commit carries at most INLINE_COMMIT_LIMIT bytes of small files
+/// inline; the rest are stored as one-chunk files. Nothing changes for the
+/// reader, and the next scan does not see them as modified.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inline_bytes_per_commit_are_capped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().join("work");
+    let url = "memory://inline-cap/agent";
+    let size = 250 * 1024;
+    let count = (lifeboat::INLINE_COMMIT_LIMIT as usize / size) + 4;
+    for i in 0..count {
+        write(&work, &format!("small/{i:04}.bin"), noise(size, i as u64));
+    }
+    let (mut folder, _) = Folder::init(&work, url).await.unwrap();
+    let report = folder.commit("many small files", &[]).await.unwrap();
+    assert_eq!(report.inline_files + report.chunked_files, count);
+    assert!(report.chunked_files >= 4, "{report:?}");
+    assert!(report.inline_files as u64 * size as u64 <= lifeboat::INLINE_COMMIT_LIMIT);
+    assert!(folder.status().await.unwrap().is_clean());
+
+    let restored = tmp.path().join("r");
+    restore(url, &restored).await.unwrap();
+    assert_eq!(snapshot(&restored), snapshot(&work));
+}

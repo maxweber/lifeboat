@@ -1,22 +1,31 @@
 //! Finding what changed in the folder since the last commit.
 //!
-//! For each file we compare size, modification time and the exec bit with
-//! the last known entry. Only when they differ (or the entry is "racy", see
-//! [`Known::is_racy`]) do we read the file and compute its SHA-256. Files
-//! that are known but no longer on disk (or now ignored) are deletions.
+//! For each file we compare size, modification time, change time (ctime),
+//! inode number and permissions with the last known entry. Only when one of
+//! them differs (or the entry is "racy", see [`Known::is_racy`]) do we read
+//! the file and compute its SHA-256. Files that are known but no longer on
+//! disk (or now ignored) are deletions.
+//!
+//! A file that cannot be stored (its name is not UTF-8, or it cannot be
+//! read) is skipped and reported; it never stops the other files from
+//! being saved. A stored file that becomes unreadable keeps its stored
+//! version.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{File, Metadata};
 use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
-use crate::error::{Error, IoContext, Result};
-use crate::format::{sha256_hex, Content, FileEntry, CHUNK_SIZE, INLINE_LIMIT};
-use crate::local::{mtime_ns, now_ns, Known};
+use crate::error::{Error, Result};
+use crate::format::{
+    sha256_hex, Content, FileEntry, CHUNK_SIZE, INLINE_COMMIT_LIMIT, INLINE_LIMIT,
+};
+use crate::local::{ctime_ns, mtime_ns, now_ns, Known};
 use crate::rules::IgnoreRules;
 
 /// A new or changed file, ready to be committed.
@@ -27,6 +36,18 @@ pub(crate) struct Scanned {
     pub inline: Vec<u8>,
     /// Where the file is on disk (chunks are read from here when uploading).
     pub abs: PathBuf,
+    /// Change time and inode seen while scanning (for the local cache).
+    pub ctime_ns: i64,
+    pub ino: u64,
+}
+
+/// A file that was left out, and why.
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct Skipped {
+    /// The path relative to the folder (invalid UTF-8 shown as U+FFFD).
+    pub path_lossy: String,
+    /// Why it was skipped.
+    pub reason: String,
 }
 
 /// The result of comparing the folder with the last known entries.
@@ -39,6 +60,8 @@ pub(crate) struct Changes {
     /// (for example because only their modification time changed). Only the
     /// local cache is updated for these; nothing is committed.
     pub refreshed: Vec<Known>,
+    /// Files that could not be looked at.
+    pub skipped: Vec<Skipped>,
     /// When the scan started (ns since 1970).
     pub started_ns: i64,
 }
@@ -66,12 +89,15 @@ pub(crate) fn find_changes(
         only.to_vec()
     };
     let mut scan = Scan {
+        root,
         known,
         changes: Changes {
             started_ns: now_ns(),
             ..Changes::default()
         },
         seen: HashSet::new(),
+        protected: Vec::new(),
+        inline_bytes: 0,
         buf: Vec::new(),
     };
 
@@ -85,54 +111,64 @@ pub(crate) fn find_changes(
         let meta = match std::fs::symlink_metadata(&start) {
             Ok(meta) => meta,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e).at(&start),
+            Err(e) => {
+                scan.skip(&start, &e.to_string());
+                continue;
+            }
         };
         if rules.is_ignored(Path::new(scope), meta.is_dir()) {
             continue;
         }
         if !meta.is_dir() {
-            scan.look_at(&start, scope.clone(), &meta)?;
+            scan.look_at(&start, scope.clone(), &meta);
             continue;
         }
-        let walker = WalkDir::new(&start)
+        let mut walker = WalkDir::new(&start)
             .follow_links(false)
             .sort_by_file_name()
-            .into_iter()
-            .filter_entry(|e| {
-                let rel = e.path().strip_prefix(root).unwrap_or(e.path());
-                !rules.is_ignored(rel, e.file_type().is_dir())
-            });
-        for item in walker {
-            let item = item.map_err(|e| {
-                let path = e.path().unwrap_or(root).to_path_buf();
-                Error::Io {
-                    path,
-                    source: e.into(),
-                }
-            })?;
-            if item.file_type().is_dir() {
-                continue;
-            }
-            let meta = match item.metadata() {
-                Ok(meta) => meta,
-                // The file vanished while we were looking: treat it as gone.
-                Err(_) if !item.path().exists() => continue,
+            .into_iter();
+        while let Some(item) = walker.next() {
+            let item = match item {
+                Ok(item) => item,
                 Err(e) => {
-                    return Err(Error::Io {
-                        path: item.path().to_path_buf(),
-                        source: e.into(),
-                    })
+                    // An unreadable folder: skip it, keep what is stored.
+                    let path = e.path().unwrap_or(root).to_path_buf();
+                    scan.skip(&path, &e.to_string());
+                    continue;
                 }
             };
-            let rel = rel_string(root, item.path())?;
-            scan.look_at(item.path(), rel, &meta)?;
+            let is_dir = item.file_type().is_dir();
+            let Some(rel) = rel_string(root, item.path()) else {
+                scan.skip(item.path(), "the name is not valid UTF-8");
+                if is_dir {
+                    walker.skip_current_dir();
+                }
+                continue;
+            };
+            if !rel.is_empty() && rules.is_ignored(Path::new(&rel), is_dir) {
+                if is_dir {
+                    walker.skip_current_dir();
+                }
+                continue;
+            }
+            if is_dir {
+                continue;
+            }
+            match item.metadata() {
+                Ok(meta) => scan.look_at(item.path(), rel, &meta),
+                // The file vanished while we were looking: treat it as gone.
+                Err(_) if std::fs::symlink_metadata(item.path()).is_err() => {}
+                Err(e) => scan.skip(item.path(), &e.to_string()),
+            }
         }
     }
 
+    let protected = std::mem::take(&mut scan.protected);
     let mut deleted: BTreeSet<String> = known
         .keys()
         .filter(|path| scopes.iter().any(|s| is_within(path, s)))
         .filter(|path| !scan.seen.contains(*path))
+        .filter(|path| !protected.iter().any(|p| is_within(path, p)))
         .cloned()
         .collect();
     // A new file can take the place of an old one outside `only`: `a`
@@ -161,30 +197,49 @@ pub(crate) fn find_changes(
 
 /// State of one run of [`find_changes`].
 struct Scan<'a> {
+    root: &'a Path,
     known: &'a BTreeMap<String, Known>,
     changes: Changes,
     /// Paths that exist and are not ignored.
     seen: HashSet<String>,
+    /// Skipped paths (files or folders): stored entries at or under them
+    /// are kept, not deleted.
+    protected: Vec<String>,
+    /// Inline bytes of this commit so far (see [`INLINE_COMMIT_LIMIT`]).
+    inline_bytes: u64,
     /// Read buffer, reused for every file.
     buf: Vec<u8>,
 }
 
 impl Scan<'_> {
-    fn look_at(&mut self, abs: &Path, rel: String, meta: &Metadata) -> Result<()> {
+    /// Records a skipped path. Its stored entries (if any) stay as they are.
+    fn skip(&mut self, abs: &Path, reason: &str) {
+        let rel = abs.strip_prefix(self.root).unwrap_or(abs);
+        if let Some(rel) = rel.to_str() {
+            self.protected.push(rel.to_string());
+        }
+        self.changes.skipped.push(Skipped {
+            path_lossy: rel.to_string_lossy().into_owned(),
+            reason: reason.to_string(),
+        });
+    }
+
+    fn look_at(&mut self, abs: &Path, rel: String, meta: &Metadata) {
         let known = self.known.get(&rel);
         let file_type = meta.file_type();
+        let (ctime, ino) = (ctime_ns(meta), meta.ino());
         if file_type.is_symlink() {
-            let target = std::fs::read_link(abs).at(abs)?;
-            let target = target
-                .to_str()
-                .ok_or_else(|| {
-                    Error::Invalid(format!("{}: link target is not UTF-8", abs.display()))
-                })?
-                .to_string();
+            let target = match std::fs::read_link(abs) {
+                Ok(target) => target,
+                Err(e) => return self.skip(abs, &e.to_string()),
+            };
+            let Some(target) = target.to_str().map(str::to_string) else {
+                return self.skip(abs, "the link target is not valid UTF-8");
+            };
             self.seen.insert(rel.clone());
             if let Some(Content::Symlink { target: old }) = known.map(|k| &k.entry.content) {
                 if *old == target {
-                    return Ok(());
+                    return;
                 }
             }
             let entry = FileEntry {
@@ -196,27 +251,28 @@ impl Scan<'_> {
                 sha256: sha256_hex(target.as_bytes()),
                 content: Content::Symlink { target },
             };
-            self.push(known.is_some(), entry, Vec::new(), abs);
+            self.push(known.is_some(), entry, Vec::new(), abs, ctime, ino);
         } else if file_type.is_file() {
             let size = meta.len();
             let mtime = mtime_ns(meta);
             let mode = meta.permissions().mode() & 0o777;
-            let exec = mode & 0o111 != 0;
             if let Some(k) = known {
                 let quick_match = !matches!(k.entry.content, Content::Symlink { .. })
                     && k.entry.size == size
                     && k.entry.mtime_ns == mtime
                     && k.entry.mode == mode
+                    && k.ctime_ns == ctime
+                    && k.ino == ino
                     && !k.is_racy();
                 if quick_match {
                     self.seen.insert(rel);
-                    return Ok(());
+                    return;
                 }
             }
             let hashed = match hash_file(abs, &mut self.buf) {
                 Ok(hashed) => hashed,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                Err(e) => return Err(e).at(abs),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+                Err(e) => return self.skip(abs, &e.to_string()),
             };
             self.seen.insert(rel.clone());
             let content = match hashed.chunks {
@@ -226,39 +282,67 @@ impl Scan<'_> {
                 },
                 None => Content::Inline,
             };
-            let entry = FileEntry {
+            let mut entry = FileEntry {
                 path: rel,
                 size: hashed.size,
-                exec,
+                exec: mode & 0o111 != 0,
                 mode,
                 mtime_ns: mtime,
                 sha256: hashed.sha256,
                 content,
             };
             if let Some(k) = known {
+                // Same bytes and permissions: nothing to commit, however
+                // the bytes are stored (inline or as a chunk).
                 let same_content = k.entry.sha256 == entry.sha256
                     && k.entry.mode == entry.mode
-                    && std::mem::discriminant(&k.entry.content)
-                        == std::mem::discriminant(&entry.content);
+                    && !matches!(k.entry.content, Content::Symlink { .. });
                 if same_content {
+                    entry.content = k.entry.content.clone();
                     self.changes.refreshed.push(Known {
                         entry,
                         verified_ns: self.changes.started_ns,
+                        ctime_ns: ctime,
+                        ino,
                     });
-                    return Ok(());
+                    return;
                 }
             }
-            self.push(known.is_some(), entry, hashed.inline, abs);
+            let mut inline = hashed.inline;
+            if !inline.is_empty() {
+                if self.inline_bytes + inline.len() as u64 > INLINE_COMMIT_LIMIT {
+                    // This commit already carries a lot of small files: store
+                    // this one as a single chunk, so the commit's write-ahead
+                    // log object stays small.
+                    entry.content = Content::Chunks {
+                        chunk_size: CHUNK_SIZE,
+                        chunks: vec![entry.sha256.clone()],
+                    };
+                    inline = Vec::new();
+                } else {
+                    self.inline_bytes += inline.len() as u64;
+                }
+            }
+            self.push(known.is_some(), entry, inline, abs, ctime, ino);
         }
         // Sockets, pipes and device files are not stored.
-        Ok(())
     }
 
-    fn push(&mut self, existed: bool, entry: FileEntry, inline: Vec<u8>, abs: &Path) {
+    fn push(
+        &mut self,
+        existed: bool,
+        entry: FileEntry,
+        inline: Vec<u8>,
+        abs: &Path,
+        ctime_ns: i64,
+        ino: u64,
+    ) {
         let scanned = Scanned {
             entry,
             inline,
             abs: abs.to_path_buf(),
+            ctime_ns,
+            ino,
         };
         if existed {
             self.changes.modified.push(scanned);
@@ -353,17 +437,12 @@ fn is_within(path: &str, scope: &str) -> bool {
         || (path.starts_with(scope) && path.as_bytes().get(scope.len()) == Some(&b'/'))
 }
 
-/// `abs` relative to `root`, with `/` between parts.
-fn rel_string(root: &Path, abs: &Path) -> Result<String> {
+/// `abs` relative to `root`, with `/` between parts, or `None` if a part
+/// of the name is not valid UTF-8.
+fn rel_string(root: &Path, abs: &Path) -> Option<String> {
     let rel = abs.strip_prefix(root).unwrap_or(abs);
-    let mut parts = Vec::new();
-    for c in rel.components() {
-        let part = c.as_os_str().to_str().ok_or_else(|| {
-            Error::Invalid(format!("{}: file names must be UTF-8", abs.display()))
-        })?;
-        parts.push(part);
-    }
-    Ok(parts.join("/"))
+    let parts: Option<Vec<&str>> = rel.components().map(|c| c.as_os_str().to_str()).collect();
+    Some(parts?.join("/"))
 }
 
 /// Turns user-given paths into paths relative to `root`.

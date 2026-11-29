@@ -40,9 +40,12 @@ mod store;
 
 pub use error::{Error, Result};
 pub use folder::{CheckpointInfo, CommitOptions, CommitReport, Folder, InitReport, Status};
-pub use format::{CommitRecord, Content, FileEntry, CHUNK_SIZE, FORMAT_VERSION, INLINE_LIMIT};
+pub use format::{
+    CommitRecord, Content, FileEntry, CHUNK_SIZE, FORMAT_VERSION, INLINE_COMMIT_LIMIT, INLINE_LIMIT,
+};
 pub use local::{find_folder, STATE_DIR};
 pub use location::StoreLocation;
 pub use restore::{restore, restore_at, RestoreReport};
 pub use rules::{DEFAULT_IGNORES, IGNORE_FILE};
+pub use scan::Skipped;
 pub use store::{clone_store, log, CloneReport};

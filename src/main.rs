@@ -215,22 +215,27 @@ impl Output {
                 push_paths(&mut out, "added", &s.added);
                 push_paths(&mut out, "modified", &s.modified);
                 push_paths(&mut out, "deleted", &s.deleted);
+                push_skipped(&mut out, &s.skipped);
                 out
             }
-            Output::Commit(r) => match &r.commit {
-                None => "Nothing to commit.\n".to_string(),
-                Some(c) => format!(
-                    "Commit {}: {} added, {} modified, {} deleted. \
-                     Uploaded {} chunk(s) ({}), reused {}.\n",
-                    c.number,
-                    c.added.len(),
-                    c.modified.len(),
-                    c.deleted.len(),
-                    r.chunks_uploaded,
-                    human_bytes(r.bytes_uploaded),
-                    r.chunks_reused
-                ),
-            },
+            Output::Commit(r) => {
+                let mut out = match &r.commit {
+                    None => "Nothing to commit.\n".to_string(),
+                    Some(c) => format!(
+                        "Commit {}: {} added, {} modified, {} deleted. \
+                         Uploaded {} chunk(s) ({}), reused {}.\n",
+                        c.number,
+                        c.added.len(),
+                        c.modified.len(),
+                        c.deleted.len(),
+                        r.chunks_uploaded,
+                        human_bytes(r.bytes_uploaded),
+                        r.chunks_reused
+                    ),
+                };
+                push_skipped(&mut out, &r.skipped);
+                out
+            }
             Output::Log(commits) => {
                 if commits.is_empty() {
                     return "No commits yet.\n".to_string();
@@ -268,6 +273,12 @@ impl Output {
 fn push_paths(out: &mut String, label: &str, paths: &[String]) {
     for path in paths {
         out.push_str(&format!("  {label:<9} {path}\n"));
+    }
+}
+
+fn push_skipped(out: &mut String, skipped: &[lifeboat::Skipped]) {
+    for s in skipped {
+        out.push_str(&format!("  skipped   {} ({})\n", s.path_lossy, s.reason));
     }
 }
 

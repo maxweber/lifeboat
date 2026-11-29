@@ -57,7 +57,7 @@ fn json_output_shapes() {
     assert_eq!(code, 0);
     assert_eq!(
         keys(&status),
-        ["added", "commit", "deleted", "modified", "store"]
+        ["added", "commit", "deleted", "modified", "skipped", "store"]
     );
     assert_eq!(
         status["added"],
@@ -75,7 +75,8 @@ fn json_output_shapes() {
             "chunks_uploaded",
             "commit",
             "committed",
-            "inline_files"
+            "inline_files",
+            "skipped"
         ]
     );
     assert_eq!(commit["committed"], true);
@@ -210,4 +211,40 @@ fn unreachable_object_store_fails_fast() {
         elapsed < std::time::Duration::from_secs(90),
         "took {elapsed:?}"
     );
+}
+
+/// MEDIUM 7: a file with a non-UTF-8 name or without read permission is
+/// skipped and listed; the commit of everything else succeeds (exit 0).
+#[test]
+fn odd_files_are_skipped_in_json() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let url = file_url(&tmp.path().join("bucket"), "agent");
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    assert_eq!(lifeboat(&work, &["init", &url]).0, 0);
+    write(&work, "events/1.edn", "{:e 1}");
+    std::fs::write(
+        work.join(std::ffi::OsStr::from_bytes(b"caf\xe9.txt")),
+        "latin-1",
+    )
+    .unwrap();
+    write(&work, "secret", "s");
+    std::fs::set_permissions(work.join("secret"), std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let (code, commit) = lifeboat(&work, &["commit", "-m", "event"]);
+    std::fs::set_permissions(work.join("secret"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(code, 0, "{commit}");
+    assert_eq!(
+        commit["commit"]["added"],
+        serde_json::json!(["events/1.edn"])
+    );
+    let skipped = commit["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 2, "{commit}");
+    for item in skipped {
+        assert_eq!(keys(item), ["path_lossy", "reason"]);
+    }
+    assert_eq!(skipped[0]["path_lossy"], "caf\u{fffd}.txt");
+    assert_eq!(skipped[1]["path_lossy"], "secret");
 }

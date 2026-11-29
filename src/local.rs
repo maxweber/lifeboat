@@ -79,12 +79,21 @@ pub(crate) struct Known {
     pub entry: FileEntry,
     /// When lifeboat last read or checked the file, in ns since 1970.
     pub verified_ns: i64,
+    /// The file's change time (ctime) on this disk. Unlike the modification
+    /// time, programs cannot set it back (`cp -p`, `touch -r`, `tar` do set
+    /// mtime back), so a rewrite that restores the old mtime is still seen.
+    #[serde(default)]
+    pub ctime_ns: i64,
+    /// The file's inode number on this disk (changes when a file is
+    /// replaced by another one, e.g. by a rename).
+    #[serde(default)]
+    pub ino: u64,
 }
 
 impl Known {
     /// See [`RACY_WINDOW_NS`].
     pub(crate) fn is_racy(&self) -> bool {
-        self.verified_ns - self.entry.mtime_ns < RACY_WINDOW_NS
+        self.verified_ns - self.entry.mtime_ns.max(self.ctime_ns) < RACY_WINDOW_NS
     }
 }
 
@@ -238,6 +247,14 @@ pub(crate) fn now_ns() -> i64 {
 /// A file's modification time in nanoseconds since 1970.
 pub(crate) fn mtime_ns(meta: &Metadata) -> i64 {
     meta.modified().map(system_time_ns).unwrap_or(0)
+}
+
+/// A file's change time (ctime) in nanoseconds since 1970.
+pub(crate) fn ctime_ns(meta: &Metadata) -> i64 {
+    use std::os::unix::fs::MetadataExt;
+    meta.ctime()
+        .saturating_mul(1_000_000_000)
+        .saturating_add(meta.ctime_nsec())
 }
 
 fn system_time_ns(t: SystemTime) -> i64 {

@@ -14,7 +14,7 @@ use crate::format::{
 };
 use crate::local::{self, Config, FolderLock, Known, LocalState};
 use crate::location::StoreLocation;
-use crate::scan::{self, Changes, Scanned};
+use crate::scan::{self, Changes, Scanned, Skipped};
 use crate::store::{collect_garbage, current_epoch, Reader, Writer};
 
 /// Run SlateDB's garbage collection on every commit whose number is a
@@ -61,6 +61,8 @@ pub struct Status {
     pub modified: Vec<String>,
     /// Files that are gone (or are now ignored).
     pub deleted: Vec<String>,
+    /// Files that could not be looked at (they keep their stored version).
+    pub skipped: Vec<Skipped>,
 }
 
 impl Status {
@@ -87,6 +89,9 @@ pub struct CommitReport {
     pub chunks_reused: usize,
     /// Bytes uploaded as chunks.
     pub bytes_uploaded: u64,
+    /// Files that could not be looked at and were left out of the commit
+    /// (they keep their stored version, if any).
+    pub skipped: Vec<Skipped>,
 }
 
 /// Options for [`Folder::commit_with`].
@@ -274,6 +279,7 @@ impl Folder {
             added: paths(&changes.added),
             modified: paths(&changes.modified),
             deleted: changes.deleted.clone(),
+            skipped: changes.skipped,
         })
     }
 
@@ -299,7 +305,10 @@ impl Folder {
         // without touching the store at all.
         let changes = self.find_changes(only.clone()).await?;
         if changes.is_empty() {
-            return Ok(CommitReport::default());
+            return Ok(CommitReport {
+                skipped: changes.skipped,
+                ..CommitReport::default()
+            });
         }
         self.check_deletions(&changes, options.force)?;
 
@@ -345,7 +354,10 @@ impl Folder {
             changes = self.find_changes(only).await?;
             if changes.is_empty() {
                 local::write_state(&self.root, &self.state)?;
-                return Ok(CommitReport::default());
+                return Ok(CommitReport {
+                    skipped: changes.skipped,
+                    ..CommitReport::default()
+                });
             }
         }
 
@@ -398,6 +410,7 @@ impl Folder {
             chunks_uploaded: stats.uploaded,
             chunks_reused: stats.reused,
             bytes_uploaded: stats.bytes_uploaded,
+            skipped: std::mem::take(&mut changes.skipped),
             ..CommitReport::default()
         };
         for scanned in changed() {
@@ -411,6 +424,8 @@ impl Folder {
             let known = Known {
                 entry: scanned.entry,
                 verified_ns: started_ns,
+                ctime_ns: scanned.ctime_ns,
+                ino: scanned.ino,
             };
             self.state.entries.insert(known.entry.path.clone(), known);
         }
@@ -599,6 +614,8 @@ pub(crate) async fn stored_state(location: &StoreLocation, rebuilt: bool) -> Res
             let known = Known {
                 entry,
                 verified_ns: 0,
+                ctime_ns: 0,
+                ino: 0,
             };
             entries.insert(known.entry.path.clone(), known);
         }

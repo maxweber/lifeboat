@@ -16,6 +16,11 @@ use crate::error::{Error, Result};
 /// Files up to this size are stored inside the database ("inline").
 pub const INLINE_LIMIT: u64 = 256 * 1024;
 
+/// At most this many bytes of small files go inline into one commit. Further
+/// small files of the same commit are stored as one-chunk files instead, so
+/// a commit's write-ahead-log object stays small.
+pub const INLINE_COMMIT_LIMIT: u64 = 64 * 1024 * 1024;
+
 /// Bigger files are split into chunks of this size (the last one may be shorter).
 pub const CHUNK_SIZE: u64 = 8 * 1024 * 1024;
 
