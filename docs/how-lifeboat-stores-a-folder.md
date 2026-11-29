@@ -261,12 +261,12 @@ The rule for operators is short. Never copy a connected folder. To move an agent
 
 ## What it costs, and what is missing
 
-A small commit costs about 65 requests, and one with a thousand small files not many more, because all small files travel in one write batch. Two of the reads are safety checks: the newest commit gives the new commit its number, and lifeboat makes sure that number is still free in the index. Measured with a counting test store, in memory, so speed against real Tigris is still unmeasured:
+A small commit costs about 55 requests, and one with a thousand small files not many more, because all small files travel in one write batch. One of the reads fetches the newest commit, to number the new one. Measured with a counting test store, in memory, so speed against real Tigris is still unmeasured:
 
 | What | Measured |
 | --- | --- |
-| One small-file commit | 10 PUT, 45 GET, 9 HEAD, 2 LIST (≈ $0.08 per 1,000 commits at S3 list prices) |
-| 1,000-file commit | 9–22 PUT, 48–98 GET (higher when a compaction runs) |
+| One small-file commit | 10 PUT, 33 GET, 9 HEAD, 2 LIST (≈ $0.08 per 1,000 commits at S3 list prices) |
+| 1,000-file commit | 9–24 PUT, 36–113 GET (higher when a compaction runs) |
 | Upload per commit, 300 commits rewriting a 200 KiB file | 0.5 MB without history; 0.8 MB at first, then 1.0–1.9 MB with history |
 | `log -n 1` on a path with 10 or 200 versions | 20 to 40 GET |
 | Restore of 51 small files, one of them (20 KiB) with 10 or 400 earlier versions | 39 GET, 193 KiB with 10; 160 GET, 1.6 MiB with 400 |

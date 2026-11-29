@@ -465,10 +465,7 @@ the indexes against the chain; there is none yet.
 ```
 
 The new commit's number is the number of the store's newest commit plus
-one, read from `commit/<head>`, never from the local cache. If the index
-already has an entry `number/<that number>`, the store is damaged, and
-the commit stops with the error kind `corrupt` instead of writing over
-it.
+one, read from `commit/<head>`, never from the local cache.
 
 Step 4 is what makes a commit all-or-nothing. SlateDB applies a write
 batch atomically, so the new contents, the commit object and the index
@@ -676,15 +673,13 @@ the number of requests small:
 - **Many small files do not mean many requests.** Small files travel
   inside the commit's single write batch. We measured with a counting
   test store (`tests/requests.rs`, in memory, so no network). A commit
-  of one small file took (median of 24) 10 writes (PUT), 54 reads (45 GET
+  of one small file took (median of 24) 10 writes (PUT), 42 reads (33 GET
   and 9 HEAD) and 2 listings. Without history it was 10 PUT, 31 GET and
-  9 HEAD. The difference is two safety reads: the newest commit (about
-  2 GET), which gives the new commit its number, and a check that this
-  number is still free in the index (from 0 up to about 16 GET, more the
-  more table files have piled up since the last compaction). Six commits
-  that each changed 1,000 small files took between 9 and 22 PUT and
-  between 48 and 98 GET; the higher numbers are commits during which a
-  compaction ran (see below). At S3 list prices a small commit costs
+  9 HEAD; the 2 extra GET read the newest commit, which gives the new
+  commit its number. In 18 commits that each changed 1,000 small files
+  we saw between 9 and 24 PUT and between 36 and 113 GET (median 14 PUT
+  and 66 GET); the higher numbers are commits during which a compaction
+  ran (see below). At S3 list prices a small commit costs
   roughly **$0.08 per 1,000 commits** (approximate; storage is extra).
 - **Every version costs storage.** Each distinct file content is stored
   once, however many files or versions share it. But every new version
