@@ -299,3 +299,167 @@ async fn local_files_are_complete_json() {
     assert!(!state.contains('\n'), "state.json is written compact");
     assert!(!work.join(".lifeboat/state.tmp").exists());
 }
+
+/// Writes a raw entry into a store, the way a hostile writer could.
+async fn plant_entry(bucket: &std::path::Path, key: &str, entry: serde_json::Value) {
+    let mut value = b"LB1\n".to_vec();
+    value.extend(serde_json::to_vec(&entry).unwrap());
+    value.push(b'\n');
+    let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new_with_prefix(bucket).unwrap());
+    let db = Db::builder("db/agent", store).build().await.unwrap();
+    let mut batch = slatedb::WriteBatch::new();
+    batch.put(key, value);
+    let handle = db.write(batch).await.unwrap();
+    db.flush().await.unwrap();
+    handle.await_durable().await.unwrap();
+    db.close().await.unwrap();
+}
+
+/// MEDIUM 5: a hostile store entry `.lifeboat` (a symlink to a folder
+/// outside the target) must not make restore write anywhere else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hostile_dot_lifeboat_entry_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bucket = tmp.path().join("bucket");
+    let url = file_url(&bucket, "agent");
+    let work = tmp.path().join("work");
+    write(&work, "a.txt", "a");
+    let (mut folder, _) = Folder::init(&work, &url).await.unwrap();
+    folder.commit("one", &[]).await.unwrap();
+    drop(folder);
+
+    let outside = tmp.path().join("outside");
+    write(&outside, "config.json", "victim's own config");
+    let target = outside.to_str().unwrap().to_string();
+    let entry = serde_json::json!({
+        "path": ".lifeboat", "size": target.len(), "exec": false, "mtime_ns": 0,
+        "sha256": "00", "kind": "symlink", "target": target
+    });
+    plant_entry(&bucket, "file/.lifeboat", entry).await;
+
+    let restored = tmp.path().join("restored");
+    let err = restore(&url, &restored).await.unwrap_err();
+    assert!(matches!(err, Error::Corrupt(_)), "got {err:?}");
+    let names: Vec<_> = std::fs::read_dir(&outside)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, vec!["config.json"]);
+    assert_eq!(
+        std::fs::read_to_string(outside.join("config.json")).unwrap(),
+        "victim's own config"
+    );
+    assert!(!restored.exists(), "a failed restore leaves no folder");
+}
+
+/// MEDIUM 5: commits never store anything under `.lifeboat/`, even when
+/// asked to by name, and restore refuses a target that is a symlink.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dot_lifeboat_is_never_stored_and_symlink_targets_are_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let url = "memory://dot-lifeboat/agent";
+    let work = tmp.path().join("work");
+    write(&work, "a.txt", "a");
+    let (mut folder, _) = Folder::init(&work, url).await.unwrap();
+    let named = folder
+        .commit(
+            "try",
+            &[".lifeboat/config.json".to_string(), ".lifeboat".to_string()],
+        )
+        .await
+        .unwrap();
+    assert!(!named.committed);
+    let all = folder.commit("all", &[]).await.unwrap().commit.unwrap();
+    assert_eq!(all.added, vec!["a.txt"]);
+
+    let real = tmp.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    let link = tmp.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    assert!(matches!(
+        restore(url, &link).await,
+        Err(Error::TargetNotEmpty(_))
+    ));
+}
+
+/// MEDIUM 9: a restore that fails half-way leaves nothing behind: no target
+/// folder and no temporary folder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_restore_leaves_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bucket = tmp.path().join("bucket");
+    let url = file_url(&bucket, "agent");
+    let work = tmp.path().join("work");
+    write(&work, "a.txt", "a");
+    write(
+        &work,
+        "big.bin",
+        noise(lifeboat::CHUNK_SIZE as usize + 10, 1),
+    );
+    let (mut folder, _) = Folder::init(&work, &url).await.unwrap();
+    folder.commit("one", &[]).await.unwrap();
+
+    // Lose one chunk: the small file restores, the big one cannot.
+    let chunk = std::fs::read_dir(bucket.join("chunks"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    std::fs::remove_file(chunk.path()).unwrap();
+
+    let parent = tmp.path().join("machine-b");
+    std::fs::create_dir(&parent).unwrap();
+    let err = restore(&url, parent.join("work")).await.unwrap_err();
+    assert!(matches!(err, Error::Corrupt(_)), "got {err:?}");
+    let left: Vec<_> = std::fs::read_dir(&parent).unwrap().collect();
+    assert!(left.is_empty(), "left behind: {left:?}");
+
+    // An existing empty target folder is replaced by a successful restore.
+    drop(folder);
+    let empty = tmp.path().join("empty-target");
+    std::fs::create_dir(&empty).unwrap();
+    let good_url = "memory://restore-into-empty/agent";
+    let good = tmp.path().join("good");
+    write(&good, "x.txt", "x");
+    let (mut g, _) = Folder::init(&good, good_url).await.unwrap();
+    g.commit("one", &[]).await.unwrap();
+    restore(good_url, &empty).await.unwrap();
+    assert!(empty.join(".lifeboat/config.json").exists());
+    assert_eq!(std::fs::read_to_string(empty.join("x.txt")).unwrap(), "x");
+}
+
+/// LOW: restore keeps the permission bits (a 0600 .env stays 0600).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restore_keeps_permission_bits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let url = "memory://perm-bits/agent";
+    let work = tmp.path().join("work");
+    for (name, mode) in [(".env", 0o600), ("shared.txt", 0o640), ("run.sh", 0o750)] {
+        write(&work, name, name);
+        std::fs::set_permissions(work.join(name), std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    let (mut folder, _) = Folder::init(&work, url).await.unwrap();
+    folder.commit("one", &[]).await.unwrap();
+
+    // A permission change alone is a modification.
+    std::fs::set_permissions(
+        work.join("shared.txt"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    assert_eq!(folder.status().await.unwrap().modified, vec!["shared.txt"]);
+    folder.commit("chmod", &[]).await.unwrap();
+
+    let restored = tmp.path().join("r");
+    restore(url, &restored).await.unwrap();
+    let mode = |name: &str| {
+        std::fs::metadata(restored.join(name))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    assert_eq!(mode(".env"), 0o600);
+    assert_eq!(mode("shared.txt"), 0o644);
+    assert_eq!(mode("run.sh"), 0o750);
+}

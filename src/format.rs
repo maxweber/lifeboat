@@ -54,6 +54,10 @@ pub struct FileEntry {
     pub size: u64,
     /// Whether the file is executable.
     pub exec: bool,
+    /// Permission bits (`rwx` for user, group and others, like `0o640`).
+    /// 0 for symlinks and for entries from before permissions were stored.
+    #[serde(default)]
+    pub mode: u32,
     /// Last modification time, in nanoseconds since 1970-01-01 UTC.
     pub mtime_ns: i64,
     /// Hex SHA-256 of the whole file (for a symlink: of its target).
@@ -168,6 +172,7 @@ mod tests {
             path: "events/0000001.edn".into(),
             size: 5,
             exec: false,
+            mode: 0o644,
             mtime_ns: 1_700_000_000_000_000_000,
             sha256: sha256_hex(b"hello"),
             content: Content::Inline,

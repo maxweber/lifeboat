@@ -191,6 +191,7 @@ impl Scan<'_> {
                 path: rel,
                 size: target.len() as u64,
                 exec: false,
+                mode: 0,
                 mtime_ns: mtime_ns(meta),
                 sha256: sha256_hex(target.as_bytes()),
                 content: Content::Symlink { target },
@@ -199,12 +200,13 @@ impl Scan<'_> {
         } else if file_type.is_file() {
             let size = meta.len();
             let mtime = mtime_ns(meta);
-            let exec = meta.permissions().mode() & 0o111 != 0;
+            let mode = meta.permissions().mode() & 0o777;
+            let exec = mode & 0o111 != 0;
             if let Some(k) = known {
                 let quick_match = !matches!(k.entry.content, Content::Symlink { .. })
                     && k.entry.size == size
                     && k.entry.mtime_ns == mtime
-                    && k.entry.exec == exec
+                    && k.entry.mode == mode
                     && !k.is_racy();
                 if quick_match {
                     self.seen.insert(rel);
@@ -228,13 +230,14 @@ impl Scan<'_> {
                 path: rel,
                 size: hashed.size,
                 exec,
+                mode,
                 mtime_ns: mtime,
                 sha256: hashed.sha256,
                 content,
             };
             if let Some(k) = known {
                 let same_content = k.entry.sha256 == entry.sha256
-                    && k.entry.exec == entry.exec
+                    && k.entry.mode == entry.mode
                     && std::mem::discriminant(&k.entry.content)
                         == std::mem::discriminant(&entry.content);
                 if same_content {
